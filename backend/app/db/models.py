@@ -79,6 +79,53 @@ class Observation(Base):
     mission: Mapped[Mission | None] = relationship(back_populates="observations")
 
 
+class UploadedRegion(Base):
+    __tablename__ = "uploaded_regions"
+
+    key: Mapped[str] = mapped_column(String, primary_key=True)
+    label: Mapped[str] = mapped_column(String)
+    description: Mapped[str] = mapped_column(Text)
+    bbox: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    modes: Mapped[list] = mapped_column(JSON)
+    metadata_source: Mapped[str] = mapped_column(String)
+
+
+class RasterAsset(Base):
+    __tablename__ = "raster_assets"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    mission_id: Mapped[str] = mapped_column(ForeignKey("missions.id"), index=True)
+    region_key: Mapped[str] = mapped_column(ForeignKey("uploaded_regions.key"), index=True)
+    role: Mapped[str] = mapped_column(String)
+    original_name: Mapped[str] = mapped_column(String)
+    storage_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    sha256: Mapped[str] = mapped_column(String(64))
+    preview_path: Mapped[str | None] = mapped_column(String, nullable=True)
+    raster_metadata: Mapped[dict] = mapped_column(JSON)
+    acquisition_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sensor_metadata: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class ModelExecution(Base):
+    __tablename__ = "model_executions"
+
+    step_id: Mapped[str] = mapped_column(ForeignKey("execution_steps.id"), primary_key=True)
+    implementation: Mapped[str] = mapped_column(String)
+    inference_kind: Mapped[str] = mapped_column(String)
+    version: Mapped[str | None] = mapped_column(String, nullable=True)
+    checkpoint: Mapped[str | None] = mapped_column(String, nullable=True)
+    parameters: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class OutputArtifact(Base):
+    __tablename__ = "output_artifacts"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    execution_step_id: Mapped[str] = mapped_column(ForeignKey("model_executions.step_id"), index=True)
+    kind: Mapped[str] = mapped_column(String)
+    storage_key: Mapped[str] = mapped_column(String)
+
+
 # ---------------------------------------------------------------------------
 # C. Model Registry
 # ---------------------------------------------------------------------------

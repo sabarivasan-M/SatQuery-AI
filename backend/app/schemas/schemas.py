@@ -56,6 +56,38 @@ class ExecutionStepOut(BaseModel):
     completed_at: datetime | None
 
 
+class ModelExecutionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    step_id: str
+    implementation: str
+    inference_kind: str
+    version: str | None
+    checkpoint: str | None
+    parameters: dict | None
+
+
+class RasterAssetOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    role: str
+    original_name: str
+    sha256: str
+    preview_path: str | None
+    raster_metadata: dict
+    acquisition_time: datetime | None
+    sensor_metadata: dict
+
+
+class OutputArtifactOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    execution_step_id: str
+    kind: str
+
+
 class ModelRegistryOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -86,6 +118,8 @@ class MissionSummaryOut(BaseModel):
 
 
 class MissionDetailOut(MissionSummaryOut):
+    model_config = ConfigDict(protected_namespaces=("model_validate", "model_dump"))
+
     result: dict | None
     confidence: dict | None
     workflow: dict | None
@@ -95,6 +129,9 @@ class MissionDetailOut(MissionSummaryOut):
     observations: list[ObservationOut]
     evidence_items: list[EvidenceOut]
     execution_steps: list[ExecutionStepOut]
+    model_executions: list[ModelExecutionOut]
+    raster_assets: list[RasterAssetOut]
+    output_artifacts: list[OutputArtifactOut]
 
 
 class AnalyzeRequest(BaseModel):
@@ -125,6 +162,7 @@ class RegionOut(BaseModel):
     bbox: list[float]
     modes: list[str]
     observations: list[ObservationOut]
+    metadata_source: str | None = None
 
 
 class KGNode(BaseModel):

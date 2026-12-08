@@ -7,19 +7,18 @@ from __future__ import annotations
 
 from app.db.models import Evidence, Mission, Observation
 from app.db.session import SessionLocal
-from app.demo_data.scenarios import EXTERNAL_SIGNAL, OPTICAL_SAR, REGIONS
+from app.demo_data.scenarios import EXTERNAL_SIGNAL, OPTICAL_SAR
 from app.services.correlation import correlate_external_signal
 
 
-def build_knowledge_graph(mission: Mission, observations: list[Observation], evidence_items: list[Evidence]) -> dict:
-    region = REGIONS.get(
-        mission.region_key,
-        {
-            "label": mission.title,
-            "description": "User-uploaded observation analyzed with SatQuery AI.",
-            "bbox": [77.101, 15.602, 77.151, 15.652],
-        },
-    )
+def build_knowledge_graph(
+    mission: Mission, observations: list[Observation], evidence_items: list[Evidence], region: dict | None,
+) -> dict:
+    region = region or {
+        "label": mission.title,
+        "description": "User-uploaded observation analyzed with SatQuery AI.",
+        "bbox": [77.101, 15.602, 77.151, 15.652],
+    }
     nodes = []
     edges = []
 

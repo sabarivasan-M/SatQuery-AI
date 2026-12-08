@@ -5,6 +5,7 @@ import type { QueryUnderstanding } from '../../api/types';
 import { Button } from '../../components/Button';
 import { Panel, SectionLabel } from '../../components/Panel';
 import { TopBar } from '../../layout/AppShell';
+import { RasterPreflight } from './RasterPreflight';
 
 interface ImageFileState {
   file: File;
@@ -132,14 +133,15 @@ export function UploadAnalysis() {
     <div className="flex flex-1 flex-col overflow-hidden">
       <TopBar
         title="Upload & Analyze Imagery"
-        subtitle="Upload your custom satellite, aerial, or drone images to run genuine pixel land-cover analysis, scene understanding, or bi-temporal change detection."
+        subtitle="Validate native raster metadata or run the prototype analysis workflow."
       />
 
       <div className="flex-1 overflow-y-auto p-8">
         <div className="mx-auto max-w-5xl space-y-6">
+          <RasterPreflight />
           {/* Analysis Type */}
           <div>
-            <SectionLabel className="mb-3">1 — Analysis mode</SectionLabel>
+            <SectionLabel className="mb-3">Prototype analysis mode</SectionLabel>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <button
                 type="button"
@@ -418,7 +420,7 @@ export function UploadAnalysis() {
                     <div>Modality: Optical Multispectral / RGB</div>
                     <div>CRS: EPSG:4326 (WGS 84)</div>
                     <div>Target Grid: 512×512 Standard</div>
-                    <div>Processing: Genuine Raster Math</div>
+                    <div>Processing: Prototype heuristics</div>
                   </div>
                 </div>
 

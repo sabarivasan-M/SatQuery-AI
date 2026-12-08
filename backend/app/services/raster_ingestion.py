@@ -1,0 +1,145 @@
+"""Inspect native GeoTIFF metadata without converting sensor bands."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import rasterio
+from PIL import Image
+from rasterio.enums import ColorInterp, Resampling
+from rasterio.warp import transform
+
+MAX_FILE_BYTES = 256 * 1024 * 1024
+MAX_DECODED_BYTES = 512 * 1024 * 1024
+MAX_BANDS = 32
+PREVIEW_EDGE = 1024
+
+
+def inspect_geotiff(path: Path) -> dict:
+    if path.suffix.lower() not in {".tif", ".tiff"}:
+        raise ValueError("Expected a .tif or .tiff file.")
+    if not path.is_file() or not 0 < path.stat().st_size <= MAX_FILE_BYTES:
+        raise ValueError("Expected a nonempty local TIFF within the file size limit.")
+
+    with rasterio.Env(GDAL_PAM_ENABLED="NO", GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR"):
+        with rasterio.open(path, driver="GTiff") as raster:
+            if raster.driver != "GTiff":
+                raise ValueError("Input must use the GeoTIFF driver.")
+            if not 0 < raster.count <= MAX_BANDS:
+                raise ValueError("Raster band count is outside the supported limit.")
+
+            decoded_bytes = raster.width * raster.height * sum(
+                np.dtype(dtype).itemsize for dtype in raster.dtypes
+            )
+            if decoded_bytes > MAX_DECODED_BYTES:
+                raise ValueError("Raster exceeds the decoded size limit.")
+
+            affine = raster.transform
+            coefficients = tuple(affine)[:6]
+            if (
+                raster.crs is None
+                or affine.is_identity
+                or not all(math.isfinite(value) for value in coefficients)
+                or affine.determinant == 0
+            ):
+                raise ValueError("Expected a CRS and a usable non-identity affine transform.")
+
+            corners = [
+                affine @ pixel
+                for pixel in [(0, 0), (raster.width, 0), (raster.width, raster.height),
+                              (0, raster.height), (0, 0)]
+            ]
+            x, y = zip(*corners)
+            longitude, latitude = transform(raster.crs, "EPSG:4326", x, y)
+            if not all(
+                math.isfinite(lon) and math.isfinite(lat) and abs(lon) <= 180 and abs(lat) <= 90
+                for lon, lat in zip(longitude, latitude)
+            ):
+                raise ValueError("Raster corners could not be transformed to valid geographic coordinates.")
+
+            bands = []
+            for index, (dtype, description, nodata) in enumerate(
+                zip(raster.dtypes, raster.descriptions, raster.nodatavals), start=1
+            ):
+                bands.append({
+                    "index": index,
+                    "dtype": dtype,
+                    "description": description,
+                    "nodata": str(nodata) if nodata is not None and not math.isfinite(nodata) else nodata,
+                })
+
+            return {
+                "crs": raster.crs.to_string(),
+                "crs_wkt": raster.crs.to_wkt(),
+                "affine": coefficients,
+                "width": raster.width,
+                "height": raster.height,
+                "pixel_size_in_crs_units": raster.res,
+                "bands": bands,
+                "wgs84_corners": list(zip(longitude, latitude)),
+                "metadata_tags": raster.tags(),
+            }
+
+
+def write_preview(path: Path, destination: Path) -> None:
+    """Write a bounded display derivative of a checked GeoTIFF."""
+    if destination.suffix.lower() != ".png" or destination.resolve() == path.resolve():
+        raise ValueError("Preview destination must be a separate PNG path.")
+    inspect_geotiff(path)
+    with rasterio.Env(GDAL_PAM_ENABLED="NO", GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR"):
+        with rasterio.open(path, driver="GTiff") as raster:
+            colors = raster.colorinterp
+            rgb = (ColorInterp.red, ColorInterp.green, ColorInterp.blue)
+            indexes = [colors.index(channel) + 1 for channel in rgb if channel in colors]
+            if len(indexes) != 3:
+                indexes = [1]
+            scale = min(1.0, PREVIEW_EDGE / max(raster.width, raster.height))
+            width = max(1, round(raster.width * scale))
+            height = max(1, round(raster.height * scale))
+            data = raster.read(
+                indexes, out_shape=(len(indexes), height, width),
+                masked=True, resampling=Resampling.nearest,
+            )
+
+    channels = []
+    valid = np.ones((height, width), dtype=bool)
+    for band in data:
+        values = np.abs(band.data) if np.iscomplexobj(band.data) else band.data
+        band_valid = ~np.ma.getmaskarray(band) & np.isfinite(values)
+        valid &= band_valid
+        display = np.zeros((height, width), dtype=np.uint8)
+        if band_valid.any():
+            low, high = np.percentile(values[band_valid], [2, 98])
+            if high > low:
+                display[band_valid] = np.clip(
+                    (values[band_valid] - low) * (255 / (high - low)), 0, 255,
+                ).astype(np.uint8)
+            else:
+                display[band_valid] = 127
+        channels.append(display)
+    if len(channels) == 1:
+        channels *= 3
+    pixels = np.stack([*channels, valid.astype(np.uint8) * 255], axis=-1)
+    with destination.open("xb") as output:
+        Image.fromarray(pixels).save(output, format="PNG")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--preview", type=Path, help="Write a display PNG to a new path.")
+    args = parser.parse_args()
+    try:
+        metadata = inspect_geotiff(args.path)
+        if args.preview is not None:
+            write_preview(args.path, args.preview)
+    except (OSError, ValueError, rasterio.errors.RasterioError) as exc:
+        parser.exit(1, f"GeoTIFF inspection failed: {exc}\n")
+    print(json.dumps(metadata, indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

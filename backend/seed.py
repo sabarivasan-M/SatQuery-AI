@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from app.db.base import Base
+from app.db.migrations import migrate_database
 from app.db.models import ExternalObservation, Mission, ModelRegistryEntry, Observation
 from app.db.session import SessionLocal, engine
 from app.demo_data.generate_imagery import IMG_SIZE, generate_all
@@ -117,7 +117,7 @@ def seed_demo_missions(db) -> None:
 
 
 def main():
-    Base.metadata.create_all(bind=engine)
+    migrate_database(engine)
     generated = generate_all()
     if generated:
         print(f"Generated demo imagery: {generated}")

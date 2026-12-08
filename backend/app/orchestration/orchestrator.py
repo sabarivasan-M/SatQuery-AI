@@ -9,15 +9,16 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
-from app.db.models import Evidence, ExecutionStep, Mission, Observation
+from app.db.models import Evidence, ExecutionStep, Mission, ModelExecution, Observation
 from app.demo_data.generate_imagery import STATIC_DIR
-from app.demo_data.scenarios import IMG_SIZE, REGIONS
+from app.demo_data.scenarios import IMG_SIZE
 from app.orchestration.workflow_planner import classify_tasks, select_services
 from app.services import change_analysis, cross_modal_analysis
 from app.services import evidence as evidence_svc
 from app.services import confidence as confidence_svc
 from app.services.input_validation import validate_geospatial, validate_inputs
 from app.services.query_understanding import understand_query
+from app.services.region_catalog import get_region
 from app.services.vqa_grounding import answer_vqa, compute_landcover_stats, generate_caption, ground_query
 
 STAGES = [
@@ -79,6 +80,7 @@ class _StepLogger:
             )
             self.db.add(step)
             self.db.flush()
+            self.record_execution(step)
             raise
         step = ExecutionStep(
             mission_id=self.mission.id, step_index=self.index, stage=stage, service_name=service_name,
@@ -88,7 +90,14 @@ class _StepLogger:
         )
         self.db.add(step)
         self.db.flush()
+        self.record_execution(step)
         return output
+
+    def record_execution(self, step: ExecutionStep) -> None:
+        if step.stage == "workflow_execution":
+            self.db.add(ModelExecution(
+                step_id=step.id, implementation=step.service_name, inference_kind="heuristic",
+            ))
 
 
 def _summarize(output) -> str:
@@ -101,15 +110,12 @@ def _summarize(output) -> str:
 
 
 def run_mission_pipeline(db: Session, mission: Mission) -> Mission:
-    region = REGIONS.get(
-        mission.region_key,
-        {
-            "label": mission.title,
-            "description": "User-uploaded observation analyzed with SatQuery AI.",
-            "bbox": [77.101, 15.602, 77.151, 15.652],
-            "modes": [mission.mode],
-        },
-    )
+    region = get_region(db, mission.region_key) or {
+        "label": mission.title,
+        "description": "User-uploaded observation analyzed with SatQuery AI.",
+        "bbox": [77.101, 15.602, 77.151, 15.652],
+        "modes": [mission.mode],
+    }
     logger = _StepLogger(db, mission)
 
     # ---- Stage 1: Understanding Query -------------------------------------------------

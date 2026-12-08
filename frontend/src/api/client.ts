@@ -13,6 +13,38 @@ import type {
 
 const API_BASE = import.meta.env.VITE_API_BASE ?? 'http://localhost:8000';
 
+export interface RasterPreflightResult {
+  mission_id?: string;
+  assets: {
+    modality: string;
+    crs: string;
+    width: number;
+    height: number;
+    bands: unknown[];
+    preview_png_base64: string;
+  }[];
+  alignment: { primary_coverage: number; secondary_coverage: number } | null;
+}
+
+export type SingleImageTask =
+  'vqa' | 'caption' | 'scene_classification' | 'grounding' | 'object_grounding' |
+  'sar_flood' | 'multispectral_flood' | 'sar_flood_vqa' | 'multispectral_flood_vqa';
+export interface SingleImageResult {
+  answer: string;
+  model: string;
+  mask_png_base64?: string;
+  sensor_comparison?: {
+    both_predicted_flood: number;
+    optical_only_predicted_flood: number;
+    sar_only_predicted_flood: number;
+    neither_predicted_flood: number;
+  };
+  region?: {
+    pixel_box: [number, number, number, number];
+    fractional_box: [number, number, number, number];
+  } | null;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
   const headers: Record<string, string> = {};
@@ -35,6 +67,20 @@ export function assetUrl(imagePath: string): string {
 }
 
 export const api = {
+  rasterPreflight: (body: FormData) =>
+    request<RasterPreflightResult>('/api/rasters/preflight', { method: 'POST', body }),
+  runSingleImage: (missionId: string, task: SingleImageTask) =>
+    request<SingleImageResult>(`/api/missions/${encodeURIComponent(missionId)}/single-image-inference`, {
+      method: 'POST',
+      body: JSON.stringify({ task }),
+    }),
+  runBitemporal: (missionId: string, answerQuestion = false) =>
+    request<SingleImageResult>(`/api/missions/${encodeURIComponent(missionId)}/bitemporal-inference`, {
+      method: 'POST', body: JSON.stringify({ answer_question: answerQuestion }),
+    }),
+  runFusion: (missionId: string) =>
+    request<SingleImageResult>(`/api/missions/${encodeURIComponent(missionId)}/optical-sar-inference`, { method: 'POST' }),
+
   health: () => request<{ status: string; mode: string }>('/api/health'),
 
   understandQuery: (query_text: string) =>
