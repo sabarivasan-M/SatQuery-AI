@@ -1,0 +1,48 @@
+services:
+  db:
+    image: postgis/postgis:16-3.4-alpine
+    environment:
+      POSTGRES_DB: satquery
+      POSTGRES_USER: satquery
+      POSTGRES_PASSWORD: satquery_dev_password
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./backend/app/db/sql/001_initial_postgres_postgis.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U satquery -d satquery"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    environment:
+      SATQUERY_ENV: production
+      SATQUERY_DATABASE_URL: postgresql+psycopg://satquery:satquery_dev_password@db:5432/satquery
+      SATQUERY_AUTH_REQUIRED: "true"
+      SATQUERY_SECRET_KEY: "${SATQUERY_SECRET_KEY:-change-me-in-production}"
+      SATQUERY_CORS_ORIGINS: "http://localhost,http://localhost:5173"
+      SATQUERY_DATA_DIR: /data
+      SATQUERY_CHECKPOINTS_DIR: /data/checkpoints
+      SATQUERY_UPLOAD_DIR: /data/uploads
+    volumes:
+      - ./data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+
+volumes:
+  pg_data:

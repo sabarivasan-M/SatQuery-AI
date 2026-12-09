@@ -14,7 +14,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from app.services.geo_utils import class_percentages, classify_landcover, find_hotspots
+from app.services.geo_utils import class_percentages, classify_landcover, find_hotspots, px_bbox_to_geo_polygon
+
+CHECKPOINTS_DIR = Path(__file__).resolve().parents[3] / "data" / "checkpoints"
 
 
 def compute_landcover_stats(image_path: Path) -> dict:
@@ -23,7 +25,15 @@ def compute_landcover_stats(image_path: Path) -> dict:
     return {"classes": classes, "percentages": class_percentages(classes)}
 
 
-def generate_caption(percentages: dict[str, float]) -> str:
+def generate_caption(percentages: dict[str, float], image_path: Path | None = None) -> str:
+    tinyrs_ckpt = CHECKPOINTS_DIR / "tinyrs"
+    if image_path is not None and (tinyrs_ckpt / "model.safetensors").is_file():
+        try:
+            from app.services.tinyrs import predict as tinyrs_predict
+
+            return tinyrs_predict(image_path, tinyrs_ckpt, "caption", "")["answer"]
+        except Exception:
+            pass
     ordered = sorted(percentages.items(), key=lambda kv: kv[1], reverse=True)
     dominant = ordered[0]
     parts = []
@@ -44,7 +54,16 @@ def generate_caption(percentages: dict[str, float]) -> str:
     )
 
 
-def answer_vqa(query_text: str, percentages: dict[str, float], stats: dict) -> dict:
+def answer_vqa(query_text: str, percentages: dict[str, float], stats: dict, image_path: Path | None = None) -> dict:
+    tinyrs_ckpt = CHECKPOINTS_DIR / "tinyrs"
+    if image_path is not None and (tinyrs_ckpt / "model.safetensors").is_file():
+        try:
+            from app.services.tinyrs import predict as tinyrs_predict
+
+            out = tinyrs_predict(image_path, tinyrs_ckpt, "vqa", query_text)
+            return {"answer": out["answer"], "referenced_classes": list(percentages.keys()), "model": out["model"]}
+        except Exception:
+            pass
     text = query_text.lower()
     referenced = []
     if "water" in text or "pond" in text:
@@ -79,7 +98,28 @@ def answer_vqa(query_text: str, percentages: dict[str, float], stats: dict) -> d
     return {"answer": answer, "referenced_classes": referenced}
 
 
-def ground_query(query_text: str, classes: dict[str, np.ndarray], size: int, bbox: list[float]) -> dict | None:
+def ground_query(
+    query_text: str, classes: dict[str, np.ndarray], size: int, bbox: list[float], image_path: Path | None = None,
+) -> dict | None:
+    dino_ckpt = CHECKPOINTS_DIR / "grounding-dino-tiny"
+    if image_path is not None and (dino_ckpt / "model.safetensors").is_file():
+        try:
+            from app.services.dino_grounding import detect_region
+
+            detected = detect_region(image_path, dino_ckpt, query_text, (size, size))
+            boxes = detected.get("regions") or ([detected["region"]] if detected.get("region") else [])
+            if boxes:
+                regions = [
+                    {
+                        "pixel_count": max(1, (b["pixel_box"][2] - b["pixel_box"][0]) * (b["pixel_box"][3] - b["pixel_box"][1])),
+                        "geometry": px_bbox_to_geo_polygon(*b["pixel_box"], size, bbox),
+                        "score": b.get("score"),
+                    }
+                    for b in boxes
+                ]
+                return {"target_class": query_text, "regions": regions, "model": detected["model"]}
+        except Exception:
+            pass
     text = query_text.lower()
     target = None
     if "water" in text or "pond" in text:

@@ -8,10 +8,25 @@ from uuid import uuid4
 import rasterio
 from sqlalchemy.orm import Session
 
+from app.core.config import UPLOAD_DIR
 from app.db.models import ExecutionStep, Mission, ModelExecution, OutputArtifact, RasterAsset, UploadedRegion
+from app.services.audit import record_audit
+from app.services.raster_ingestion import parse_acquisition_datetime
 from app.services.raster_pairs import RasterInput
 
-UPLOAD_DIRECTORY = Path(__file__).resolve().parents[2] / "uploads"
+UPLOAD_DIRECTORY = UPLOAD_DIR
+
+
+def wgs84_bbox(corners: list[tuple[float, float]]) -> tuple[list[float], bool]:
+    """Compute [west, south, east, north] supporting antimeridian-crossing scenes (RFC 7946)."""
+    longitude, latitude = zip(*corners)
+    south, north = float(min(latitude)), float(max(latitude))
+    if max(longitude) - min(longitude) <= 180:
+        return [float(min(longitude)), south, float(max(longitude)), north], False
+    shifted = [lon + 360.0 if lon < 0 else lon for lon in longitude]
+    west = ((min(shifted) + 180.0) % 360.0) - 180.0
+    east = ((max(shifted) + 180.0) % 360.0) - 180.0
+    return [float(west), south, float(east), north], True
 
 
 def prepare_native_upload(
@@ -19,19 +34,17 @@ def prepare_native_upload(
 ) -> str:
     mode = result["mode"]
     primary = result["assets"][0]
-    longitude, latitude = zip(*primary["wgs84_corners"])
-    if max(longitude) - min(longitude) > 180:
-        raise ValueError("Preparing an antimeridian-crossing scene is currently unsupported.")
+    bbox, crosses_antimeridian = wgs84_bbox(primary["wgs84_corners"])
     region_key = f"native-{uuid4().hex}"
     db.add(UploadedRegion(
         key=region_key, label=inputs[0][1], description="Native GeoTIFF upload",
-        bbox=[min(longitude), min(latitude), max(longitude), max(latitude)],
+        bbox=bbox,
         modes=[mode], metadata_source="native_geotiff",
     ))
     mission = Mission(
         title=inputs[0][1], query_text=query, mode=mode, region_key=region_key,
         status="pending", is_demo=False,
-        validation={key: result[key] for key in ("mode", "alignment")},
+        validation={**{key: result[key] for key in ("mode", "alignment")}, "crosses_antimeridian": crosses_antimeridian},
     )
     db.add(mission)
     roles = {"single_image": ["single"], "bi_temporal": ["before", "after"], "optical_sar": ["optical", "sar"]}
@@ -65,14 +78,23 @@ def prepare_native_upload(
                 for chunk in iter(lambda: source.read(1024 * 1024), b""):
                     digest.update(chunk)
                     destination.write(chunk)
-            acquired_at = item.acquired_at.astimezone(timezone.utc) if item.acquired_at else None
+            acquired_at = (
+                item.acquired_at.astimezone(timezone.utc)
+                if item.acquired_at
+                else parse_acquisition_datetime(metadata.get("acquired_at"))
+            )
+            provenance = metadata.get("provenance") or {}
             db.add(RasterAsset(
                 mission_id=mission_id, region_key=region_key, role=role, original_name=name,
                 storage_key=storage_key, sha256=digest.hexdigest(), acquisition_time=acquired_at,
                 raster_metadata={key: value for key, value in metadata.items() if key != "preview_png_base64"},
                 sensor_metadata={
-                    "modality": item.modality, "modality_source": "user_provided",
+                    "modality": metadata["modality"],
+                    "modality_source": metadata["modality_source"],
                     "acquisition_source": metadata["acquisition_source"],
+                    "sensor": provenance.get("sensor"),
+                    "platform": provenance.get("platform"),
+                    "sidecar": provenance.get("sidecar"),
                 },
             ))
         artifact_key = f"{uuid4().hex}.json"
@@ -89,6 +111,10 @@ def prepare_native_upload(
         db.add(OutputArtifact(
             execution_step_id=step.id, kind="raster_validation_manifest", storage_key=artifact_key,
         ))
+        record_audit(
+            db, "native_upload_prepared", mission_id=mission_id,
+            details=f"Prepared {mode} mission with {len(inputs)} native GeoTIFF asset(s).",
+        )
         db.commit()
     except Exception:
         db.rollback()

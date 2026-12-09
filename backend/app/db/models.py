@@ -219,3 +219,57 @@ class ExternalObservation(Base):
     value: Mapped[float] = mapped_column(Float)
     unit: Mapped[str] = mapped_column(String)
     notes: Mapped[str] = mapped_column(Text, default="")
+
+
+# ---------------------------------------------------------------------------
+# G. Benchmark & Evaluation Store
+# ---------------------------------------------------------------------------
+class BenchmarkRun(Base):
+    __tablename__ = "benchmark_runs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    benchmark: Mapped[str] = mapped_column(String, index=True)
+    split: Mapped[str] = mapped_column(String)
+    model_name: Mapped[str] = mapped_column(String)
+    checkpoint_sha256: Mapped[str | None] = mapped_column(String, nullable=True)
+    sample_count: Mapped[int] = mapped_column(default=0)
+    status: Mapped[str] = mapped_column(String, default="completed")
+    metrics: Mapped[dict] = mapped_column(JSON, default=dict)
+    provenance: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+# ---------------------------------------------------------------------------
+# H. Users, Ownership & Async Inference Jobs
+# ---------------------------------------------------------------------------
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    username: Mapped[str] = mapped_column(String, unique=True, index=True)
+    role: Mapped[str] = mapped_column(String, default="analyst")  # admin | analyst | viewer
+    password_hash: Mapped[str] = mapped_column(String)
+    is_active: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class MissionOwnership(Base):
+    __tablename__ = "mission_ownership"
+
+    mission_id: Mapped[str] = mapped_column(ForeignKey("missions.id"), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+
+
+class InferenceJob(Base):
+    __tablename__ = "inference_jobs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    mission_id: Mapped[str] = mapped_column(ForeignKey("missions.id"), index=True)
+    job_type: Mapped[str] = mapped_column(String)  # orchestrator | single_image | bitemporal | optical_sar
+    status: Mapped[str] = mapped_column(String, default="queued")  # queued | running | completed | failed
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

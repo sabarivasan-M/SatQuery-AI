@@ -8,8 +8,31 @@ from pathlib import Path
 
 from PIL import Image
 
+from app.services.geo_utils import bbox_overlap_ratio
+
 SPLITS = {"train", "validation", "test"}
 REQUIRED_FIELDS = {"image", "caption", "scene_id", "split", "source", "license"}
+
+
+def _extract_bbox(row: dict, line_number: int) -> list[float] | None:
+    raw = row.get("bbox")
+    if raw is None and isinstance(row.get("footprint"), dict):
+        fp = row["footprint"]
+        if isinstance(fp.get("bbox"), list):
+            raw = fp["bbox"]
+        elif fp.get("type") == "Polygon" and isinstance(fp.get("coordinates"), list) and fp["coordinates"]:
+            ring = fp["coordinates"][0]
+            xs = [float(pt[0]) for pt in ring]
+            ys = [float(pt[1]) for pt in ring]
+            raw = [min(xs), min(ys), max(xs), max(ys)]
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or len(raw) != 4 or not all(isinstance(v, (int, float)) for v in raw):
+        raise ValueError(f"Row {line_number} has an invalid bbox; expected [west, south, east, north].")
+    w, s, e, n = (float(v) for v in raw)
+    if w >= e or s >= n:
+        raise ValueError(f"Row {line_number} has a degenerate bbox.")
+    return [w, s, e, n]
 
 
 def prepare_manifest(index: Path, image_root: Path, output: Path) -> dict[str, int]:
@@ -17,6 +40,7 @@ def prepare_manifest(index: Path, image_root: Path, output: Path) -> dict[str, i
     counts = dict.fromkeys(sorted(SPLITS), 0)
     scene_splits: dict[str, str] = {}
     content_splits: dict[str, str] = {}
+    spatial_boxes: dict[str, list[list[float]]] = {split: [] for split in SPLITS}
     known_images: dict[Path, str] = {}
     rows = []
 
@@ -51,12 +75,27 @@ def prepare_manifest(index: Path, image_root: Path, output: Path) -> dict[str, i
             checksum = known_images[path]
             if content_splits.setdefault(checksum, split) != split:
                 raise ValueError(f"Row {line_number} repeats image bytes in a different split.")
+            bbox = _extract_bbox(row, line_number)
+            if bbox is not None:
+                for other_split, boxes in spatial_boxes.items():
+                    if other_split == split:
+                        continue
+                    if any(bbox_overlap_ratio(bbox, existing) > 0.0 for existing in boxes):
+                        raise ValueError(
+                            f"Row {line_number} overlaps geographically with a scene in split '{other_split}'."
+                        )
+                spatial_boxes[split].append(bbox)
             counts[split] += 1
-            rows.append({
+            exported_row = {
                 **{key: row[key] for key in sorted(REQUIRED_FIELDS)},
                 "image": path.relative_to(root).as_posix(),
                 "sha256": checksum,
-            })
+            }
+            if bbox is not None:
+                exported_row["bbox"] = bbox
+            if isinstance(row.get("modality"), str) and row["modality"].strip():
+                exported_row["modality"] = row["modality"].strip()
+            rows.append(exported_row)
 
     if not all(counts.values()):
         raise ValueError("Include at least one example in each of train, validation and test.")

@@ -150,6 +150,38 @@ export interface MissionSummary {
   updated_at: string;
 }
 
+export interface RasterAsset {
+  id: string;
+  role: string;
+  original_name: string;
+  sha256: string;
+  preview_path: string | null;
+  raster_metadata: {
+    crs?: string;
+    width?: number;
+    height?: number;
+    bands?: unknown[];
+    [key: string]: unknown;
+  };
+  acquisition_time: string | null;
+  sensor_metadata: Record<string, unknown>;
+}
+
+export interface ModelExecution {
+  step_id: string;
+  implementation: string;
+  inference_kind: string;
+  version: string | null;
+  checkpoint: string | null;
+  parameters: Record<string, unknown> | null;
+}
+
+export interface OutputArtifact {
+  id: string;
+  execution_step_id: string;
+  kind: string;
+}
+
 export interface MissionDetail extends MissionSummary {
   result: MissionResult | null;
   confidence: ConfidenceBreakdown | null;
@@ -160,6 +192,9 @@ export interface MissionDetail extends MissionSummary {
   observations: Observation[];
   evidence_items: EvidenceItem[];
   execution_steps: ExecutionStep[];
+  model_executions?: ModelExecution[];
+  raster_assets?: RasterAsset[];
+  output_artifacts?: OutputArtifact[];
 }
 
 export interface KGNode {
@@ -208,4 +243,17 @@ export interface ValidateInputsResponse {
   observations_count: number;
   overall_status: boolean;
   footprint_overlap_ratio?: number;
+}
+
+export interface BenchmarkRun {
+  id: string;
+  benchmark: string;
+  split: string;
+  model_name: string;
+  checkpoint_sha256: string | null;
+  sample_count: number;
+  status: string;
+  metrics: Record<string, unknown>;
+  provenance: Record<string, unknown>;
+  created_at: string;
 }

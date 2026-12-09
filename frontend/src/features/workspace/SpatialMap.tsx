@@ -88,7 +88,7 @@ export function SpatialMap({
         const sourceId = `feature-${f.id}`;
         const fillId = `${sourceId}-fill`;
         const lineId = `${sourceId}-line`;
-        const geojson: GeoJSON.Feature = { type: 'Feature', properties: { id: f.id, label: f.label }, geometry: f.geometry as any };
+        const geojson: GeoJSON.Feature = { type: 'Feature', properties: { id: f.id, label: f.label }, geometry: f.geometry as unknown as GeoJSON.Geometry };
         const existing = map!.getSource(sourceId) as maplibregl.GeoJSONSource | undefined;
         if (existing) {
           existing.setData(geojson);

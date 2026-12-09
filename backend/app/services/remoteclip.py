@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -13,6 +14,7 @@ CHECKPOINT_SHA256 = "60014e395d930a3f2963d1d89c8522bf4ad56775571e4356e866864789a
 ARCHITECTURE = "ViT-B-32"
 
 
+@lru_cache(maxsize=2)
 def load_remoteclip(checkpoint: Path, device: str):
     if not checkpoint.is_file():
         raise ValueError("The official RemoteCLIP checkpoint is missing.")
@@ -43,7 +45,7 @@ def rank_text(
     if len({text.strip().casefold() for text in candidates}) != len(candidates):
         raise ValueError("Candidate descriptions must be distinct.")
 
-    model, preprocess, tokenizer = load_remoteclip(checkpoint, device)
+    model, preprocess, tokenizer = load_remoteclip(checkpoint.resolve(), device)
     import torch
 
     with Image.open(image_path) as image:

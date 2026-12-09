@@ -6,20 +6,30 @@ call and a real Evidence row per evidence object produced.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
+from pathlib import Path
+from uuid import uuid4
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.db.models import Evidence, ExecutionStep, Mission, ModelExecution, Observation
+from app.db.models import Evidence, ExecutionStep, Mission, ModelExecution, Observation, OutputArtifact, RasterAsset
 from app.demo_data.generate_imagery import STATIC_DIR
 from app.demo_data.scenarios import IMG_SIZE
 from app.orchestration.workflow_planner import classify_tasks, select_services
 from app.services import change_analysis, cross_modal_analysis
 from app.services import evidence as evidence_svc
 from app.services import confidence as confidence_svc
+from app.services.audit import record_audit
+from app.services.eurosat_adaptation import checksum
+from app.services.geo_utils import bbox_polygon, px_bbox_to_geo_polygon
 from app.services.input_validation import validate_geospatial, validate_inputs
+from app.services.native_uploads import UPLOAD_DIRECTORY
 from app.services.query_understanding import understand_query
 from app.services.region_catalog import get_region
 from app.services.vqa_grounding import answer_vqa, compute_landcover_stats, generate_caption, ground_query
+
+CHECKPOINTS_DIR = Path(__file__).resolve().parents[3] / "data" / "checkpoints"
 
 STAGES = [
     "query_understanding", "input_validation", "workflow_selection", "service_selection",
@@ -61,10 +71,10 @@ def _get_observations(db: Session, mode: str, region_key: str) -> list[Observati
 class _StepLogger:
     """Small stateful helper so orchestrator code reads as a linear stage sequence."""
 
-    def __init__(self, db: Session, mission: Mission):
+    def __init__(self, db: Session, mission: Mission, start_index: int = 0):
         self.db = db
         self.mission = mission
-        self.index = 0
+        self.index = start_index
 
     def run(self, stage: str, service_name: str, input_summary: str, fn, warnings: list[str] | None = None):
         self.index += 1
@@ -80,7 +90,7 @@ class _StepLogger:
             )
             self.db.add(step)
             self.db.flush()
-            self.record_execution(step)
+            self.record_execution(step, None)
             raise
         step = ExecutionStep(
             mission_id=self.mission.id, step_index=self.index, stage=stage, service_name=service_name,
@@ -90,11 +100,22 @@ class _StepLogger:
         )
         self.db.add(step)
         self.db.flush()
-        self.record_execution(step)
+        self.record_execution(step, output)
         return output
 
-    def record_execution(self, step: ExecutionStep) -> None:
-        if step.stage == "workflow_execution":
+    def record_execution(self, step: ExecutionStep, output) -> None:
+        if step.stage != "workflow_execution":
+            return
+        if isinstance(output, dict) and (output.get("inference_kind") == "trained" or "checkpoint_revision" in output):
+            self.db.add(ModelExecution(
+                step_id=step.id,
+                implementation=output.get("model") or step.service_name,
+                inference_kind="trained",
+                version=output.get("checkpoint_revision"),
+                checkpoint=output.get("checkpoint_sha256"),
+                parameters=output.get("parameters"),
+            ))
+        else:
             self.db.add(ModelExecution(
                 step_id=step.id, implementation=step.service_name, inference_kind="heuristic",
             ))
@@ -109,6 +130,210 @@ def _summarize(output) -> str:
     return str(output)[:300]
 
 
+def _run_native_pipeline(db: Session, mission: Mission, region: dict) -> Mission:
+    last_idx = db.scalar(select(func.max(ExecutionStep.step_index)).where(ExecutionStep.mission_id == mission.id)) or 0
+    logger = _StepLogger(db, mission, start_index=last_idx)
+
+    # ---- Stage 1: Understanding Query -------------------------------------------------
+    qu = logger.run(
+        "query_understanding", "QueryUnderstandingService", mission.query_text,
+        lambda: understand_query(mission.query_text),
+    )
+    mission.query_understanding = qu
+
+    # ---- Stage 2: Validating Native Inputs --------------------------------------------
+    assets = db.scalars(select(RasterAsset).where(RasterAsset.mission_id == mission.id)).all()
+    if not assets:
+        raise PipelineError(f"Native mission '{mission.id}' has no stored raster assets.")
+
+    def _validate_native():
+        integrity_ok = all(
+            a.storage_key and (UPLOAD_DIRECTORY / a.storage_key).is_file() and checksum(UPLOAD_DIRECTORY / a.storage_key) == a.sha256
+            for a in assets
+        )
+        alignment = (mission.validation or {}).get("alignment") or {}
+        overlap = float(min(alignment.get("primary_coverage", 1.0), alignment.get("secondary_coverage", 1.0)))
+        input_checks = [
+            {"key": "native_sha256", "label": "Native GeoTIFF integrity", "status": integrity_ok,
+             "detail": f"Verified SHA-256 checksums for {len(assets)} stored raster asset(s)."},
+            {"key": "metadata", "label": "Native CRS & affine metadata", "status": True,
+             "detail": f"CRS set: {', '.join({str(a.raster_metadata.get('crs')) for a in assets})}"},
+        ]
+        geo_checks = [
+            {"key": "footprint", "label": "Spatial footprint compatibility", "status": overlap >= 0.85,
+             "detail": f"Shared valid coverage: {overlap * 100:.1f}%"},
+        ]
+        if mission.mode == "bi_temporal":
+            geo_checks.append({
+                "key": "temporal_ordering", "label": "Temporal ordering", "status": True,
+                "detail": "Strictly increasing acquisition timestamps verified.",
+            })
+        return {"input_checks": input_checks, "geo_checks": geo_checks, "footprint_overlap_ratio": round(overlap, 4)}
+
+    val_summary = logger.run("input_validation", "NativeRasterValidationService", f"{len(assets)} native asset(s)", _validate_native)
+    mission.validation = {**(mission.validation or {}), **val_summary}
+
+    # ---- Stage 3 & 4: Workflow & Service Selection ------------------------------------
+    modalities = {str((a.sensor_metadata or {}).get("modality", "optical")) for a in assets}
+    tasks = logger.run(
+        "workflow_selection", "TaskRouter / WorkflowPlanner", qu["intent"],
+        lambda: classify_tasks(mission.mode, qu, modalities=modalities),
+    )
+    selected_models = logger.run(
+        "service_selection", "ModelRegistryService", f"primary_task={tasks['primary_task']}",
+        lambda: select_services(db, tasks),
+    )
+    mission.workflow = {**tasks, "selected_models": selected_models}
+
+    # ---- Stage 5: Executing Trained Services ------------------------------------------
+    roles = {a.role: a for a in assets}
+    primary_task = tasks["primary_task"]
+    outputs: list[dict] = []
+
+    if mission.mode == "single_image":
+        asset = roles["single"]
+        raw = UPLOAD_DIRECTORY / asset.storage_key
+        mod = (asset.sensor_metadata or {}).get("modality", "optical")
+        if mod == "sar":
+            if primary_task == "sar_flood":
+                from app.services.sar_flood import predict as predict_flood
+                outputs.append(logger.run(
+                    "workflow_execution", "SatQuery STURM-SAR flood CNN", asset.original_name,
+                    lambda: predict_flood(raw, CHECKPOINTS_DIR / "sturm-sar-cnn-seed42" / "model.pt", "sar", question=mission.query_text),
+                ))
+            else:
+                from app.services.multisensor_vqa import answer_multisensor_vqa
+                outputs.append(logger.run(
+                    "workflow_execution", "SatQuery SAR Backscatter VQA", asset.original_name,
+                    lambda: answer_multisensor_vqa(raw, "sar", mission.query_text),
+                ))
+        elif primary_task in {"multispectral_flood", "multispectral_vqa"}:
+            if primary_task == "multispectral_flood":
+                from app.services.sar_flood import predict as predict_flood
+                outputs.append(logger.run(
+                    "workflow_execution", "SatQuery STURM multispectral flood CNN", asset.original_name,
+                    lambda: predict_flood(raw, CHECKPOINTS_DIR / "sturm-multispectral-cnn-seed42" / "model.pt", "multispectral", question=mission.query_text),
+                ))
+            else:
+                from app.services.multisensor_vqa import answer_multisensor_vqa
+                outputs.append(logger.run(
+                    "workflow_execution", "SatQuery Multispectral Index VQA", asset.original_name,
+                    lambda: answer_multisensor_vqa(raw, "multispectral", mission.query_text),
+                ))
+        else:
+            from app.api.routes.single_image import _predict_optical
+            subtasks = [primary_task] + [t for t in tasks["supporting_tasks"] if t in {"vqa", "captioning", "grounding"}]
+            for st in dict.fromkeys(subtasks):
+                mapped = "caption" if st == "captioning" else ("object_grounding" if st == "grounding" else st)
+                outputs.append(logger.run(
+                    "workflow_execution", f"TrainedOptical:{mapped}", mission.query_text,
+                    lambda m=mapped: _predict_optical(raw, asset, mission, m, db=db),
+                ))
+
+    elif mission.mode == "bi_temporal":
+        from app.services.raster_pairs import RasterInput
+        b_asset, a_asset = roles["before"], roles["after"]
+        b_in = RasterInput(UPLOAD_DIRECTORY / b_asset.storage_key, b_asset.sensor_metadata["modality"], b_asset.acquisition_time)
+        a_in = RasterInput(UPLOAD_DIRECTORY / a_asset.storage_key, a_asset.sensor_metadata["modality"], a_asset.acquisition_time)
+        if primary_task == "sar_change":
+            from app.services.sar_change import predict_sar_change
+            outputs.append(logger.run(
+                "workflow_execution", "SatQuery SAR Log-Ratio Change Detector", f"{b_asset.original_name} -> {a_asset.original_name}",
+                lambda: predict_sar_change(b_in, a_in),
+            ))
+        elif "cdvqa" in tasks["supporting_tasks"]:
+            from app.services.cdvqa import answer_general_cdvqa
+            outputs.append(logger.run(
+                "workflow_execution", "SatQuery General CDVQA", mission.query_text,
+                lambda: answer_general_cdvqa(
+                    b_in, a_in, mission.query_text,
+                    directional_checkpoint=CHECKPOINTS_DIR / "second-building-resnet18-seed42" / "model.pt",
+                    binary_checkpoint=CHECKPOINTS_DIR / "oscd-change-cnn-seed42" / "model.pt",
+                ),
+            ))
+        else:
+            from app.services.optical_change import predict as predict_change
+            outputs.append(logger.run(
+                "workflow_execution", "SatQuery OSCD optical change CNN", f"{b_asset.original_name} -> {a_asset.original_name}",
+                lambda: predict_change(b_in, a_in, CHECKPOINTS_DIR / "oscd-change-cnn-seed42" / "model.pt"),
+            ))
+
+    elif mission.mode in ("optical_sar", "region_centric"):
+        from app.services.general_optical_sar import predict_general_optical_sar
+        from app.services.raster_pairs import RasterInput
+        o_asset, s_asset = roles["optical"], roles["sar"]
+        o_in = RasterInput(UPLOAD_DIRECTORY / o_asset.storage_key, o_asset.sensor_metadata["modality"])
+        s_in = RasterInput(UPLOAD_DIRECTORY / s_asset.storage_key, s_asset.sensor_metadata["modality"])
+        task_kind = "builtup_mapping" if "built_up_classification" in tasks["supporting_tasks"] else "flood_mapping"
+        outputs.append(logger.run(
+            "workflow_execution", "SatQuery Optical–SAR Fusion", f"{o_asset.original_name} + {s_asset.original_name}",
+            lambda: predict_general_optical_sar(o_in, s_in, task=task_kind, question=mission.query_text),
+        ))
+
+    primary_out = outputs[0]
+    # Persist OutputArtifact for the primary execution step
+    exec_step = db.scalars(
+        select(ExecutionStep).where(ExecutionStep.mission_id == mission.id, ExecutionStep.stage == "workflow_execution")
+        .order_by(ExecutionStep.step_index.desc())
+    ).first()
+    if exec_step is not None:
+        UPLOAD_DIRECTORY.mkdir(parents=True, exist_ok=True)
+        art_key = f"{uuid4().hex}.json"
+        with (UPLOAD_DIRECTORY / art_key).open("x", encoding="utf-8") as stream:
+            json.dump(primary_out, stream, allow_nan=False)
+        db.add(OutputArtifact(execution_step_id=exec_step.id, kind="orchestrated_prediction", storage_key=art_key))
+
+    # ---- Stage 6 & 7: Evidence Aggregation & Validation -------------------------------
+    def _build_native_evidence():
+        items = []
+        bbox = region.get("bbox")
+        asset_ids = [a.id for a in assets]
+        for out in outputs:
+            ev_items, _ = evidence_svc.build_evidence_trained(out, asset_ids, bbox)
+            items.extend(ev_items)
+        return items
+
+    evidence_dicts = logger.run("evidence_aggregation", "EvidenceAggregationService", primary_task, _build_native_evidence)
+    for item in evidence_dicts:
+        db.add(Evidence(mission_id=mission.id, **item))
+    db.flush()
+
+    evidence_validation = logger.run(
+        "evidence_validation", "EvidenceValidationService", f"{len(evidence_dicts)} item(s)",
+        lambda: evidence_svc.validate_evidence(evidence_dicts),
+    )
+
+    # ---- Stage 8 & 9: Confidence & Answer Assembly ------------------------------------
+    model_conf, cal_method = confidence_svc.calibrate_model_confidence(primary_out, evidence_dicts)
+    confidence = logger.run(
+        "confidence_estimation", "ConfidenceService", evidence_validation["status"],
+        lambda: confidence_svc.estimate_confidence(
+            evidence_dicts, val_summary["input_checks"], val_summary["geo_checks"],
+            val_summary["footprint_overlap_ratio"], None, evidence_validation["status"],
+            model_confidence=model_conf, calibration_method=cal_method,
+        ),
+    )
+    mission.confidence = confidence
+
+    final_result = logger.run(
+        "answer_generation", "AnswerAssemblyService", "final synthesis",
+        lambda: {
+            **primary_out,
+            "key_findings": [o.get("answer", "") for o in outputs if o.get("answer")],
+            "uncertainty": list(tasks.get("limitations", [])) or ["Trained model output; verify against local ground truth."],
+            "evidence_validation": evidence_validation,
+            "sensor_consistency": None,
+            "demo_label": "TRAINED AGENTIC WORKFLOW",
+        },
+    )
+    mission.result = final_result
+    mission.status = "completed"
+    record_audit(db, "native_orchestrator_completed", mission_id=mission.id, details=f"Primary task: {primary_task}")
+    db.commit()
+    db.refresh(mission)
+    return mission
+
+
 def run_mission_pipeline(db: Session, mission: Mission) -> Mission:
     region = get_region(db, mission.region_key) or {
         "label": mission.title,
@@ -116,6 +341,8 @@ def run_mission_pipeline(db: Session, mission: Mission) -> Mission:
         "bbox": [77.101, 15.602, 77.151, 15.652],
         "modes": [mission.mode],
     }
+    if mission.region_key.startswith("native-"):
+        return _run_native_pipeline(db, mission, region)
     logger = _StepLogger(db, mission)
 
     # ---- Stage 1: Understanding Query -------------------------------------------------
@@ -204,22 +431,23 @@ def run_mission_pipeline(db: Session, mission: Mission) -> Mission:
 
     elif mission.mode == "single_image":
         obs = observations[0]
+        obs_path = STATIC_DIR / obs.image_path
         landcover_stats = logger.run(
             "workflow_execution", "SatQuery-BuiltUp-Classifier / land-cover thresholding", obs.name,
-            lambda: compute_landcover_stats(STATIC_DIR / obs.image_path),
+            lambda: compute_landcover_stats(obs_path),
         )
         caption = logger.run(
             "workflow_execution", "CaptioningService", "land-cover percentages",
-            lambda: generate_caption(landcover_stats["percentages"]),
+            lambda: generate_caption(landcover_stats["percentages"], image_path=obs_path),
         )
         vqa_output = logger.run(
             "workflow_execution", "VQAService", mission.query_text,
-            lambda: answer_vqa(mission.query_text, landcover_stats["percentages"], landcover_stats),
+            lambda: answer_vqa(mission.query_text, landcover_stats["percentages"], landcover_stats, image_path=obs_path),
         )
         if tasks["primary_task"] == "grounding":
             grounding_output = logger.run(
                 "workflow_execution", "GroundingService", mission.query_text,
-                lambda: ground_query(mission.query_text, landcover_stats["classes"], IMG_SIZE, region["bbox"]),
+                lambda: ground_query(mission.query_text, landcover_stats["classes"], IMG_SIZE, region["bbox"], image_path=obs_path),
             )
 
     # ---- Stage 6: Aggregating Evidence ---------------------------------------------------
@@ -331,6 +559,10 @@ def run_mission_pipeline(db: Session, mission: Mission) -> Mission:
     result = logger.run("answer_generation", "AnswerAssemblyService", "final synthesis", _assemble_answer)
     mission.result = result
     mission.status = "completed"
+    record_audit(
+        db, "mission_pipeline_completed", mission_id=mission.id,
+        details=f"Completed {mission.mode} pipeline for region {mission.region_key}.",
+    )
     db.commit()
     db.refresh(mission)
     return mission

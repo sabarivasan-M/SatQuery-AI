@@ -123,3 +123,86 @@ def predict_building_transition(before: np.ndarray, after: np.ndarray, checkpoin
     prediction = probabilities.argmax(axis=0)
     prediction[(probabilities.max(axis=0) < threshold) | ~valid] = 0
     return prediction, valid
+
+
+def predict_native_pair(before, after, checkpoint: Path, question: str | None = None) -> dict:
+    """Run directional building gain/loss segmentation on a native bi-temporal optical GeoTIFF pair."""
+    from base64 import b64encode
+    from io import BytesIO
+    from PIL import Image
+    from rasterio.windows import Window
+    from app.services.optical_change import _pixel_area_m2, rgb_indices
+    from app.services.raster_pairs import read_aligned_window, validate_rasters
+
+    validation = validate_rasters("bi_temporal", before, after)
+    primary = validation["assets"][0]
+    if before.modality not in {"optical", "multispectral"}:
+        raise ValueError("Directional building change requires optical RGB inputs.")
+    width, height = primary["width"], primary["height"]
+    before_idx = rgb_indices(before.path)
+    after_idx = rgb_indices(after.path)
+
+    prediction = np.zeros((height, width), dtype=np.uint8)
+    valid = np.zeros((height, width), dtype=bool)
+    tile_size = 1024
+    for row_off in range(0, height, tile_size):
+        tile_h = min(tile_size, height - row_off)
+        for col_off in range(0, width, tile_size):
+            tile_w = min(tile_size, width - col_off)
+            first_all, second_all = read_aligned_window(
+                "bi_temporal", before, after, Window(col_off, row_off, tile_w, tile_h),
+            )
+            first = np.transpose(first_all[before_idx].data, (1, 2, 0))
+            second = np.transpose(second_all[after_idx].data, (1, 2, 0))
+            tile_valid = (
+                ~np.ma.getmaskarray(first_all[before_idx]).any(axis=0)
+                & ~np.ma.getmaskarray(second_all[after_idx]).any(axis=0)
+                & np.isfinite(first).all(axis=2) & np.isfinite(second).all(axis=2)
+            )
+            if not tile_valid.any():
+                continue
+            tile_pred, _ = predict_building_transition(first, second, checkpoint)
+            tile_pred[~tile_valid] = 0
+            prediction[row_off : row_off + tile_h, col_off : col_off + tile_w] = tile_pred
+            valid[row_off : row_off + tile_h, col_off : col_off + tile_w] = tile_valid
+
+    summary = summarize_directions(prediction, valid)
+    px_area_m2 = _pixel_area_m2(before.path)
+    gain_ha = round(summary["gain_pixels"] * px_area_m2 / 10_000.0, 4) if px_area_m2 is not None else None
+    loss_ha = round(summary["loss_pixels"] * px_area_m2 / 10_000.0, 4) if px_area_m2 is not None else None
+
+    visual = np.zeros((height, width, 4), dtype=np.uint8)
+    visual[prediction == GAIN] = [0, 212, 130, 170]
+    visual[prediction == LOSS] = [230, 68, 76, 170]
+    preview_img = Image.fromarray(visual)
+    if max(width, height) > 1024:
+        scale = 1024 / max(width, height)
+        preview_img = preview_img.resize((max(1, round(width * scale)), max(1, round(height * scale))), Image.Resampling.NEAREST)
+    output = BytesIO()
+    preview_img.save(output, format="PNG")
+
+    answer = (
+        f"Predicted {summary['gain_pixels']:,} building-gain pixels and {summary['loss_pixels']:,} building-loss pixels "
+        f"(net {summary['net_building_pixels']:+,} pixels across {summary['valid_pixels']:,} shared valid pixels)."
+    )
+    if gain_ha is not None and loss_ha is not None:
+        answer += f" Estimated area: +{gain_ha:.2f} ha gain, -{loss_ha:.2f} ha loss."
+
+    return {
+        "model": "SatQuery Directional Building Change",
+        "checkpoint_revision": "1",
+        "checkpoint_sha256": checksum(checkpoint),
+        "answer": answer,
+        "gain_pixels": summary["gain_pixels"],
+        "loss_pixels": summary["loss_pixels"],
+        "net_building_pixels": summary["net_building_pixels"],
+        "valid_pixel_count": summary["valid_pixels"],
+        "gain_area_ha": gain_ha,
+        "loss_area_ha": loss_ha,
+        "coordinate_space": "primary_raster_pixel",
+        "mask_png_base64": b64encode(output.getvalue()).decode("ascii"),
+        "parameters": {"device": "cpu", "alignment": validation["alignment"]},
+        "confidence": None,
+        "_prediction": prediction,
+        "_valid": valid,
+    }

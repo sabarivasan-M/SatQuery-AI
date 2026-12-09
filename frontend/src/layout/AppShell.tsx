@@ -83,7 +83,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <div className="border-t border-border-subtle px-4 py-3">
           <div className="flex items-center gap-2 text-[11px] text-ink-muted">
             <span className="h-1.5 w-1.5 animate-pulse-slow rounded-full bg-ok" />
-            Prototype backend online
+            SatQuery AI backend online
           </div>
         </div>
       </aside>

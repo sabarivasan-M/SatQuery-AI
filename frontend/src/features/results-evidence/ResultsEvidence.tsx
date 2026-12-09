@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { api } from '../../api/client';
+import { api, artifactUrl } from '../../api/client';
 import { useAsync } from '../../hooks/useAsync';
 import { LoadingState, ErrorState } from '../../components/States';
 import { Panel } from '../../components/Panel';
@@ -125,8 +125,47 @@ export function ResultsEvidence() {
                     <div className="text-ink-muted">{o.sensor_type} · {new Date(o.acquisition_time).toLocaleDateString()}</div>
                   </div>
                 ))}
+                {mission.observations.length === 0 && mission.raster_assets?.map((asset) => (
+                  <div key={asset.id} className="text-xs">
+                    <div className="font-semibold text-ink-primary">{asset.original_name} ({asset.role})</div>
+                    <div className="font-mono text-ink-muted">
+                      {String(asset.sensor_metadata?.modality ?? 'raster')} · {asset.raster_metadata.crs ?? 'unknown CRS'} · {asset.sha256.slice(0, 12)}…
+                    </div>
+                  </div>
+                ))}
               </div>
             </Panel>
+
+            {mission.model_executions && mission.model_executions.length > 0 && (
+              <Panel eyebrow="Provenance" title="Model Executions">
+                <div className="space-y-2 text-xs">
+                  {mission.model_executions.map((ex) => (
+                    <div key={ex.step_id} className="rounded border border-border-subtle p-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-ink-primary">{ex.implementation}</span>
+                        <StatusBadge status={ex.inference_kind} />
+                      </div>
+                      <div className="mt-0.5 font-mono text-[10px] text-ink-muted">
+                        v{ex.version ?? 'n/a'}{ex.checkpoint ? ` · ${ex.checkpoint.slice(0, 12)}…` : ''}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </Panel>
+            )}
+
+            {mission.output_artifacts && mission.output_artifacts.length > 0 && (
+              <Panel eyebrow="Provenance" title="Output Artifacts">
+                <div className="space-y-2 text-xs">
+                  {mission.output_artifacts.map((art) => (
+                    <div key={art.id} className="flex items-center justify-between">
+                      <span className="font-mono text-ink-primary">{art.kind}</span>
+                      <a href={artifactUrl(art.id, true)} className="text-accent hover:underline">Download</a>
+                    </div>
+                  ))}
+                </div>
+              </Panel>
+            )}
           </div>
         </div>
       </div>

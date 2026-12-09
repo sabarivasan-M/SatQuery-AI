@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import re
 
 import numpy as np
 import rasterio
@@ -55,10 +57,11 @@ def inspect_geotiff(path: Path) -> dict:
             x, y = zip(*corners)
             longitude, latitude = transform(raster.crs, "EPSG:4326", x, y)
             if not all(
-                math.isfinite(lon) and math.isfinite(lat) and abs(lon) <= 180 and abs(lat) <= 90
+                math.isfinite(lon) and math.isfinite(lat) and abs(lon) <= 360 and abs(lat) <= 90
                 for lon, lat in zip(longitude, latitude)
             ):
                 raise ValueError("Raster corners could not be transformed to valid geographic coordinates.")
+            longitude = tuple(((lon + 180.0) % 360.0) - 180.0 if abs(lon) > 180 else lon for lon in longitude)
 
             bands = []
             for index, (dtype, description, nodata) in enumerate(
@@ -71,6 +74,8 @@ def inspect_geotiff(path: Path) -> dict:
                     "nodata": str(nodata) if nodata is not None and not math.isfinite(nodata) else nodata,
                 })
 
+            tags = raster.tags()
+            provenance = extract_provenance(path, tags, bands)
             return {
                 "crs": raster.crs.to_string(),
                 "crs_wkt": raster.crs.to_wkt(),
@@ -80,8 +85,106 @@ def inspect_geotiff(path: Path) -> dict:
                 "pixel_size_in_crs_units": raster.res,
                 "bands": bands,
                 "wgs84_corners": list(zip(longitude, latitude)),
-                "metadata_tags": raster.tags(),
+                "metadata_tags": tags,
+                "provenance": provenance,
             }
+
+
+_SAR_BAND_TOKENS = {"vv", "vh", "hh", "hv", "sar", "sigma0", "gamma0", "beta0"}
+_OPTICAL_BAND_TOKENS = {"red", "green", "blue", "rgb", "b02", "b03", "b04", "b2", "b3", "b4"}
+
+
+def parse_acquisition_datetime(raw: object) -> datetime | None:
+    """Parse common TIFF, GDAL, or STAC datetime strings into timezone-aware UTC."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if re.fullmatch(r"\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}", text):
+        text = text.replace(":", "-", 2).replace(" ", "T") + "Z"
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _read_sidecar_metadata(path: Path) -> dict:
+    for candidate in (path.with_suffix(".json"), path.with_name(f"{path.name}.json"), path.with_suffix(".stac.json")):
+        if candidate.is_file() and candidate.stat().st_size <= 1024 * 1024:
+            try:
+                payload = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(payload, dict):
+                    return {"path": candidate.name, "data": payload}
+            except (OSError, ValueError):
+                continue
+    return {}
+
+
+def extract_provenance(path: Path, tags: dict, bands: list[dict], sidecar_payload: dict | None = None) -> dict:
+    """Infer sensor modality, platform, and acquisition time from GeoTIFF tags, bands, and optional sidecar."""
+    normalized_tags = {str(k).casefold(): str(v).strip() for k, v in (tags or {}).items() if v is not None}
+    sidecar = {"path": "uploaded_sidecar", "data": sidecar_payload} if isinstance(sidecar_payload, dict) else _read_sidecar_metadata(path)
+    sidecar_data = sidecar.get("data", {})
+    properties = sidecar_data.get("properties", {}) if isinstance(sidecar_data.get("properties"), dict) else {}
+
+    acquired_at: datetime | None = None
+    acquisition_source: str | None = None
+    for key in ("datetime", "start_datetime", "acquired", "acquisition_time", "acquisition_date"):
+        dt = parse_acquisition_datetime(properties.get(key) or sidecar_data.get(key))
+        if dt is not None:
+            acquired_at = dt
+            acquisition_source = "stac_sidecar"
+            break
+    if acquired_at is None:
+        for key in ("tifftag_datetime", "acquisition_time", "acquisition_date", "datetime", "date_time", "sensing_time"):
+            dt = parse_acquisition_datetime(normalized_tags.get(key))
+            if dt is not None:
+                acquired_at = dt
+                acquisition_source = "geotiff_tags"
+                break
+
+    sensor = (
+        properties.get("instruments", [None])[0]
+        if isinstance(properties.get("instruments"), list) and properties.get("instruments")
+        else properties.get("sensor") or sidecar_data.get("sensor") or normalized_tags.get("sensor")
+        or normalized_tags.get("instrument") or normalized_tags.get("tifftag_software")
+    )
+    platform = (
+        properties.get("platform") or sidecar_data.get("platform")
+        or normalized_tags.get("platform") or normalized_tags.get("satellite")
+    )
+    pipeline = normalized_tags.get("pipeline")
+    band_desc = {str(b.get("description") or "").strip().casefold() for b in bands}
+
+    modality: str | None = None
+    modality_source: str | None = None
+    sidecar_modality = properties.get("satquery:modality") or sidecar_data.get("modality")
+    if isinstance(sidecar_modality, str) and sidecar_modality in {"optical", "multispectral", "sar"}:
+        modality = sidecar_modality
+        modality_source = "stac_sidecar"
+    elif pipeline == "s1_preprocessing" or any(tok in band_desc for tok in _SAR_BAND_TOKENS) or "sar" in str(sensor or "").casefold():
+        modality = "sar"
+        modality_source = "geotiff_tags"
+    elif pipeline == "s2_preprocessing" or (len(bands) > 4 and not any(tok in band_desc for tok in _SAR_BAND_TOKENS)):
+        modality = "multispectral"
+        modality_source = "geotiff_tags"
+    elif len(bands) in (3, 4) or any(tok in band_desc for tok in _OPTICAL_BAND_TOKENS):
+        modality = "optical"
+        modality_source = "geotiff_tags"
+
+    return {
+        "modality": modality,
+        "modality_source": modality_source,
+        "acquired_at": acquired_at.isoformat() if acquired_at is not None else None,
+        "acquisition_source": acquisition_source,
+        "sensor": sensor,
+        "platform": platform,
+        "sidecar": sidecar.get("path"),
+    }
 
 
 def write_preview(path: Path, destination: Path) -> None:

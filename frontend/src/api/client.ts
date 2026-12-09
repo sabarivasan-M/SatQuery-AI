@@ -1,4 +1,5 @@
 import type {
+  BenchmarkRun,
   CorrelationResult,
   ExternalObservation,
   KnowledgeGraph,
@@ -17,18 +18,50 @@ export interface RasterPreflightResult {
   mission_id?: string;
   assets: {
     modality: string;
+    modality_source?: string;
+    acquisition_source?: string | null;
+    acquired_at?: string | null;
     crs: string;
     width: number;
     height: number;
     bands: unknown[];
     preview_png_base64: string;
+    provenance?: {
+      sensor?: string | null;
+      platform?: string | null;
+      sidecar?: string | null;
+    };
   }[];
-  alignment: { primary_coverage: number; secondary_coverage: number } | null;
+  alignment: {
+    primary_coverage: number;
+    secondary_coverage: number;
+    coregistration?: {
+      status: string;
+      estimated_shift_px: [number, number];
+      estimated_shift_m: number;
+      zero_shift_correlation: number | null;
+      peak_correlation: number | null;
+    };
+  } | null;
+}
+
+export interface BenchmarkInspectResult {
+  benchmark: string;
+  sample_id: string;
+  width: number;
+  height: number;
+  channels: string[];
+  coordinate_space: string;
+  pixel_extent: [number, number, number, number];
+  crs: null;
+  affine: null;
+  preview_png_base64: string;
 }
 
 export type SingleImageTask =
   'vqa' | 'caption' | 'scene_classification' | 'grounding' | 'object_grounding' |
-  'sar_flood' | 'multispectral_flood' | 'sar_flood_vqa' | 'multispectral_flood_vqa';
+  'sar_flood' | 'multispectral_flood' | 'sar_flood_vqa' | 'multispectral_flood_vqa' |
+  'sar_vqa' | 'multispectral_vqa';
 export interface SingleImageResult {
   answer: string;
   model: string;
@@ -43,6 +76,11 @@ export interface SingleImageResult {
     pixel_box: [number, number, number, number];
     fractional_box: [number, number, number, number];
   } | null;
+  regions?: {
+    pixel_box: [number, number, number, number];
+    fractional_box: [number, number, number, number];
+    score?: number;
+  }[];
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -66,20 +104,43 @@ export function assetUrl(imagePath: string): string {
   return `${API_BASE}/static/imagery/${imagePath}`;
 }
 
+export function rasterAssetPreviewUrl(assetId: string): string {
+  return `${API_BASE}/api/rasters/assets/${encodeURIComponent(assetId)}/preview`;
+}
+
+export function artifactUrl(artifactId: string, download = false): string {
+  return `${API_BASE}/api/artifacts/${encodeURIComponent(artifactId)}${download ? '?download=true' : ''}`;
+}
+
 export const api = {
   rasterPreflight: (body: FormData) =>
     request<RasterPreflightResult>('/api/rasters/preflight', { method: 'POST', body }),
+  listBenchmarkSamples: () =>
+    request<Record<string, string[]>>('/api/rasters/benchmark-samples'),
+  inspectBenchmarkImage: (benchmark: string, sampleId: string) =>
+    request<BenchmarkInspectResult>(
+      `/api/rasters/benchmark-inspect/${encodeURIComponent(benchmark)}/${encodeURIComponent(sampleId)}`,
+    ),
   runSingleImage: (missionId: string, task: SingleImageTask) =>
     request<SingleImageResult>(`/api/missions/${encodeURIComponent(missionId)}/single-image-inference`, {
       method: 'POST',
       body: JSON.stringify({ task }),
     }),
-  runBitemporal: (missionId: string, answerQuestion = false) =>
+  runBitemporal: (
+    missionId: string,
+    answerQuestion = false,
+    mode: 'binary' | 'directional' | 'cdvqa' | 'sar_change' = 'binary',
+  ) =>
     request<SingleImageResult>(`/api/missions/${encodeURIComponent(missionId)}/bitemporal-inference`, {
-      method: 'POST', body: JSON.stringify({ answer_question: answerQuestion }),
+      method: 'POST', body: JSON.stringify({ answer_question: answerQuestion, mode }),
     }),
-  runFusion: (missionId: string) =>
-    request<SingleImageResult>(`/api/missions/${encodeURIComponent(missionId)}/optical-sar-inference`, { method: 'POST' }),
+  runFusion: (
+    missionId: string,
+    mode: 'flood_fusion' | 'cross_sensor_change' | 'builtup_fusion' | 'general_flood_fusion' | 'cross_modal_vqa' = 'flood_fusion',
+  ) =>
+    request<SingleImageResult>(`/api/missions/${encodeURIComponent(missionId)}/optical-sar-inference`, {
+      method: 'POST', body: JSON.stringify({ mode }),
+    }),
 
   health: () => request<{ status: string; mode: string }>('/api/health'),
 
@@ -106,6 +167,8 @@ export const api = {
 
   listMissions: () => request<MissionSummary[]>('/api/missions'),
   getMission: (id: string) => request<MissionDetail>(`/api/missions/${id}`),
+  runMissionOrchestrator: (id: string) =>
+    request<MissionDetail>(`/api/missions/${encodeURIComponent(id)}/run-orchestrator`, { method: 'POST' }),
   updateMissionFeedback: (id: string, body: { saved?: boolean; user_feedback?: string }) =>
     request<MissionSummary>(`/api/missions/${id}/feedback`, { method: 'PATCH', body: JSON.stringify(body) }),
 
@@ -115,6 +178,9 @@ export const api = {
     request<{ mission_id: string; format: string; content: string }>(`/api/report/${missionId}`, { method: 'POST' }),
 
   listModels: () => request<ModelRegistryEntry[]>('/api/models'),
+  listBenchmarks: () => request<BenchmarkRun[]>('/api/benchmarks'),
+  syncBenchmarks: () => request<{ ingested_count: number }>('/api/benchmarks/sync', { method: 'POST' }),
+  runSystemBenchmark: () => request<BenchmarkRun>('/api/benchmarks/run-system', { method: 'POST' }),
 
   listRegions: () => request<Region[]>('/api/regions'),
   getRegion: (key: string) => request<Region>(`/api/regions/${key}`),

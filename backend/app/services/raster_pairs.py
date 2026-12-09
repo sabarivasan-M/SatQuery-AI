@@ -14,7 +14,8 @@ from rasterio.vrt import WarpedVRT
 from rasterio.warp import reproject
 from rasterio.windows import Window
 
-from app.services.raster_ingestion import inspect_geotiff
+from app.services.raster_ingestion import inspect_geotiff, parse_acquisition_datetime
+from app.services.sar_preprocessing import verify_coregistration
 
 Modality = Literal["optical", "multispectral", "sar"]
 PAIR_MIN_COVERAGE = 0.85
@@ -24,7 +25,7 @@ MASK_EDGE = 1024
 @dataclass(frozen=True)
 class RasterInput:
     path: Path
-    modality: Modality
+    modality: Modality | None = None
     acquired_at: datetime | None = None
 
 
@@ -60,33 +61,63 @@ def validate_rasters(mode: str, primary: RasterInput, secondary: RasterInput | N
 
     rasters = [primary] if secondary is None else [primary, secondary]
     for item in rasters:
-        if item.modality not in {"optical", "multispectral", "sar"}:
+        if item.modality is not None and item.modality not in {"optical", "multispectral", "sar"}:
             raise ValueError("Unsupported sensor modality.")
         if item.acquired_at is not None and item.acquired_at.utcoffset() is None:
             raise ValueError("Acquisition timestamps must include a time zone.")
 
     if secondary is not None and mode == "optical_sar":
-        if primary.modality not in {"optical", "multispectral"} or secondary.modality != "sar":
+        if primary.modality is not None and primary.modality not in {"optical", "multispectral"}:
+            raise ValueError("Optical–SAR mode requires optical or multispectral first and SAR second.")
+        if secondary.modality is not None and secondary.modality != "sar":
             raise ValueError("Optical–SAR mode requires optical or multispectral first and SAR second.")
     if secondary is not None and mode == "bi_temporal":
-        if primary.modality != secondary.modality:
+        if primary.modality is not None and secondary.modality is not None and primary.modality != secondary.modality:
             raise ValueError("Temporal rasters must have matching modality.")
-        if primary.acquired_at is None or secondary.acquired_at is None or primary.acquired_at >= secondary.acquired_at:
+        if primary.acquired_at is not None and secondary.acquired_at is not None and primary.acquired_at >= secondary.acquired_at:
             raise ValueError("Temporal analysis requires explicit, strictly increasing acquisition times.")
 
     assets = []
+    resolved_modalities: list[str] = []
+    resolved_times: list[datetime | None] = []
     for item in rasters:
         metadata = inspect_geotiff(item.path)
+        provenance = metadata.get("provenance") or {}
+        modality = item.modality or provenance.get("modality")
+        if modality not in {"optical", "multispectral", "sar"}:
+            raise ValueError("Sensor modality could not be inferred from raster tags or sidecar; specify it explicitly.")
+        modality_source = (
+            provenance["modality_source"]
+            if (item.modality is None or item.modality == provenance.get("modality")) and provenance.get("modality_source")
+            else "user_provided"
+        )
+        acquired_at = item.acquired_at or parse_acquisition_datetime(provenance.get("acquired_at"))
+        acquisition_source = (
+            "user_provided"
+            if item.acquired_at is not None
+            else provenance.get("acquisition_source")
+        )
+        resolved_modalities.append(modality)
+        resolved_times.append(acquired_at)
         assets.append({
             **metadata,
-            "modality": item.modality,
-            "modality_source": "user_provided",
-            "acquired_at": item.acquired_at.isoformat() if item.acquired_at is not None else None,
-            "acquisition_source": "user_provided" if item.acquired_at is not None else None,
+            "modality": modality,
+            "modality_source": modality_source,
+            "acquired_at": acquired_at.isoformat() if acquired_at is not None else None,
+            "acquisition_source": acquisition_source,
         })
     result = {"mode": mode, "assets": assets, "alignment": None}
     if secondary is None:
         return result
+
+    if mode == "optical_sar":
+        if resolved_modalities[0] not in {"optical", "multispectral"} or resolved_modalities[1] != "sar":
+            raise ValueError("Optical–SAR mode requires optical or multispectral first and SAR second.")
+    if mode == "bi_temporal":
+        if resolved_modalities[0] != resolved_modalities[1]:
+            raise ValueError("Temporal rasters must have matching modality.")
+        if resolved_times[0] is None or resolved_times[1] is None or resolved_times[0] >= resolved_times[1]:
+            raise ValueError("Temporal analysis requires explicit, strictly increasing acquisition times.")
 
     first, second = assets
     if mode == "bi_temporal" and [band["description"] for band in first["bands"]] != [
@@ -99,6 +130,7 @@ def validate_rasters(mode: str, primary: RasterInput, secondary: RasterInput | N
     if min(coverage) < PAIR_MIN_COVERAGE:
         raise ValueError("Raster pair has insufficient shared valid coverage.")
     same_grid = all(first[key] == second[key] for key in ("crs_wkt", "affine", "width", "height"))
+    coregistration = verify_coregistration(primary.path, secondary.path)
     result["alignment"] = {
         "same_native_grid": same_grid,
         "primary_coverage": coverage[0],
@@ -106,6 +138,7 @@ def validate_rasters(mode: str, primary: RasterInput, secondary: RasterInput | N
         "minimum_coverage": PAIR_MIN_COVERAGE,
         "reference_grid": {key: first[key] for key in ("crs_wkt", "affine", "width", "height")},
         "method": "bounded_reprojected_validity_masks",
+        "coregistration": coregistration,
     }
     return result
 

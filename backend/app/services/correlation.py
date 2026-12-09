@@ -12,13 +12,48 @@ import math
 import numpy as np
 
 from app.db.models import ExternalObservation
+from app.services.geo_utils import px_to_lonlat
 
-SPATIAL_PROXIMITY_PX = 60  # "near" if within this many demo-raster pixels
+DEFAULT_PROXIMITY_KM = 2.0
+DEMO_RASTER_SIZE = 512
+
+
+def _haversine_km(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
+    r_km = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2.0 * r_km * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _extract_lonlat(
+    geometry: dict | None,
+    region_bbox: list[float] | None,
+    raster_size: int = DEMO_RASTER_SIZE,
+) -> tuple[float, float] | None:
+    if not isinstance(geometry, dict):
+        return None
+    gtype = geometry.get("type")
+    coords = geometry.get("coordinates")
+    if gtype == "Point" and isinstance(coords, (list, tuple)) and len(coords) >= 2:
+        return float(coords[0]), float(coords[1])
+    if gtype == "Polygon" and isinstance(coords, list) and coords and coords[0]:
+        ring = coords[0]
+        return float(sum(p[0] for p in ring) / len(ring)), float(sum(p[1] for p in ring) / len(ring))
+    cx, cy = geometry.get("cx"), geometry.get("cy")
+    if cx is not None and cy is not None and region_bbox and len(region_bbox) == 4:
+        return px_to_lonlat(float(cx), float(cy), raster_size, region_bbox)
+    return None
 
 
 def correlate_external_signal(
     external_points: list[ExternalObservation],
-    feature_px: tuple[float, float] | None,
+    feature_px: tuple[float, float] | None = None,
+    *,
+    feature_geo: dict | tuple[float, float] | None = None,
+    region_bbox: list[float] | None = None,
+    proximity_km: float = DEFAULT_PROXIMITY_KM,
 ) -> dict:
     if not external_points:
         return {
@@ -37,15 +72,33 @@ def correlate_external_signal(
     slope, _intercept = np.polyfit(days, values, 1) if len(days) >= 2 else (0.0, values[0])
     slope = float(slope)
 
+    target_lonlat: tuple[float, float] | None = None
+    if isinstance(feature_geo, tuple) and len(feature_geo) == 2:
+        target_lonlat = (float(feature_geo[0]), float(feature_geo[1]))
+    elif isinstance(feature_geo, dict):
+        target_lonlat = _extract_lonlat(feature_geo, region_bbox)
+    elif feature_px is not None and region_bbox and len(region_bbox) == 4:
+        target_lonlat = px_to_lonlat(float(feature_px[0]), float(feature_px[1]), DEMO_RASTER_SIZE, region_bbox)
+
     spatial_overlap = False
-    if feature_px is not None:
+    min_distance_km: float | None = None
+    if target_lonlat is not None:
+        tlon, tlat = target_lonlat
+        for p in external_points:
+            pt_lonlat = _extract_lonlat(p.geometry, region_bbox)
+            if pt_lonlat is None:
+                continue
+            dist_km = _haversine_km(tlon, tlat, pt_lonlat[0], pt_lonlat[1])
+            min_distance_km = dist_km if min_distance_km is None else min(min_distance_km, dist_km)
+            if dist_km <= proximity_km:
+                spatial_overlap = True
+    elif feature_px is not None:
+        # Fallback when no CRS/bbox is supplied
         fx, fy = feature_px
         for p in external_points:
             geo = p.geometry or {}
             px, py = geo.get("cx"), geo.get("cy")
-            if px is None or py is None:
-                continue
-            if math.dist((fx, fy), (px, py)) <= SPATIAL_PROXIMITY_PX:
+            if px is not None and py is not None and math.dist((fx, fy), (px, py)) <= 60:
                 spatial_overlap = True
                 break
 

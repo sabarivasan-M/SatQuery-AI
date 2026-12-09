@@ -53,8 +53,9 @@ def api_correlate(region_key: str, db: Session = Depends(get_db)):
         .all()
     )
     feature_px = None
+    region = get_region(db, region_key)
     if region_key == OPTICAL_SAR["region_key"]:
         patch = OPTICAL_SAR["layout"]["ambiguous_patch"]
         feature_px = (patch["cx"], patch["cy"])
-    corr = correlate_external_signal(points, feature_px)
+    corr = correlate_external_signal(points, feature_px, region_bbox=region.get("bbox") if region else None)
     return CorrelationOut(region_key=region_key, external_points=points, **corr)

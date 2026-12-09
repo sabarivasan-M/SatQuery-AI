@@ -36,7 +36,7 @@ def checksum(path: Path) -> str:
     return digest.hexdigest()
 
 
-def load_examples(root: Path, per_class: int, seed: int) -> dict:
+def load_examples(root: Path, per_class: int | None, seed: int) -> dict:
     import pyarrow.parquet as pq
     from random import Random
 
@@ -56,7 +56,8 @@ def load_examples(root: Path, per_class: int, seed: int) -> dict:
         rng = Random(seed)
         examples = []
         for label, group in enumerate(groups):
-            for index in sorted(rng.sample(group, per_class)):
+            chosen = group if per_class is None else sorted(rng.sample(group, per_class))
+            for index in chosen:
                 data = table["image"][index].as_py()["bytes"]
                 digest = sha256(data).hexdigest()
                 if digest in seen and seen[digest] != split:
@@ -99,8 +100,8 @@ def compare_openai(checkpoint: Path, rows, device: str) -> float:
 
 
 def train(
-    root: Path, checkpoint: Path, output: Path, per_class: int, epochs: int, seed: int,
-    device: str, openai_checkpoint: Path | None = None,
+    root: Path, checkpoint: Path, output: Path, per_class: int | None, epochs: int, seed: int,
+    device: str, openai_checkpoint: Path | None = None, batch_size: int = 256,
 ) -> dict:
     import torch
     from torch import nn
@@ -138,12 +139,18 @@ def train(
     training_log = []
     x, y = features["train"]
     for epoch in range(1, epochs + 1):
-        optimizer.zero_grad()
-        loss = F.cross_entropy(logits(x, True), y)
-        loss.backward()
-        optimizer.step()
+        perm = torch.randperm(len(x), device=device)
+        epoch_loss = 0.0
+        batches = 0
+        for batch in perm.split(batch_size):
+            optimizer.zero_grad()
+            loss = F.cross_entropy(logits(x[batch], True), y[batch])
+            loss.backward()
+            optimizer.step()
+            epoch_loss += loss.item()
+            batches += 1
         validation = accuracy("validation", True)
-        training_log.append({"epoch": epoch, "training_loss": loss.item(), "validation_accuracy": validation})
+        training_log.append({"epoch": epoch, "training_loss": epoch_loss / max(batches, 1), "validation_accuracy": validation})
         if validation > best_validation:
             best_validation = validation
             best = {name: tensor.detach().cpu().clone() for name, tensor in adapter.state_dict().items()}
@@ -184,16 +191,18 @@ def main() -> None:
     parser.add_argument("dataset", type=Path)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--per-class", type=int, default=6)
+    parser.add_argument("--per-class", type=int, default=6, help="Samples per class, or 0 for the full split.")
+    parser.add_argument("--full-split", action="store_true", help="Train and evaluate on all split examples.")
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--openai-checkpoint", type=Path)
     args = parser.parse_args()
-    if args.per_class < 1 or args.epochs < 1:
-        parser.error("per-class and epochs must be positive")
+    per_class = None if (args.full_split or args.per_class == 0) else args.per_class
+    if (per_class is not None and per_class < 1) or args.epochs < 1:
+        parser.error("per-class (unless --full-split / 0) and epochs must be positive")
     result = train(
-        args.dataset, args.checkpoint, args.output, args.per_class, args.epochs, args.seed, args.device,
+        args.dataset, args.checkpoint, args.output, per_class, args.epochs, args.seed, args.device,
         args.openai_checkpoint,
     )
     print(json.dumps({key: value for key, value in result.items() if key != "training_log"}, indent=2))

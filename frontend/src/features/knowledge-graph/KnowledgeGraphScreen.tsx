@@ -18,6 +18,11 @@ interface SimNode extends KGNode {
   fy?: number | null;
 }
 
+interface SimLink extends Omit<KGEdge, 'source' | 'target'> {
+  source: SimNode;
+  target: SimNode;
+}
+
 const TYPE_STYLE: Record<string, { r: number; fill: string; stroke: string }> = {
   region: { r: 16, fill: '#0f2a38', stroke: '#3fb6e8' },
   observation: { r: 11, fill: '#0f1f38', stroke: '#4f8fe8' },
@@ -43,7 +48,7 @@ export function KnowledgeGraphScreen() {
   const svgRef = useRef<SVGSVGElement>(null);
   const gRef = useRef<SVGGElement>(null);
   const [nodes, setNodes] = useState<SimNode[]>([]);
-  const [links, setLinks] = useState<(KGEdge & { source: SimNode; target: SimNode })[]>([]);
+  const [links, setLinks] = useState<SimLink[]>([]);
   const [selected, setSelected] = useState<KGNode | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
 
@@ -51,22 +56,22 @@ export function KnowledgeGraphScreen() {
     if (!graph) return;
     const simNodes: SimNode[] = graph.nodes.map((n) => ({ ...n, x: Math.random() * 600, y: Math.random() * 400 }));
     const byId = new Map(simNodes.map((n) => [n.id, n]));
-    const simLinks = graph.edges
+    const simLinks: SimLink[] = graph.edges
       .filter((e) => byId.has(e.source) && byId.has(e.target))
       .map((e) => ({ ...e, source: byId.get(e.source)!, target: byId.get(e.target)! }));
 
     const sim = d3
-      .forceSimulation(simNodes as any)
-      .force('link', d3.forceLink(simLinks as any).id((d: any) => d.id).distance(90).strength(0.6))
+      .forceSimulation<SimNode>(simNodes)
+      .force('link', d3.forceLink<SimNode, SimLink>(simLinks).id((d) => d.id).distance(90).strength(0.6))
       .force('charge', d3.forceManyBody().strength(-260))
       .force('center', d3.forceCenter(340, 230))
-      .force('collide', d3.forceCollide().radius((d: any) => nodeStyle(d).r + 24))
+      .force('collide', d3.forceCollide<SimNode>().radius((d) => nodeStyle(d).r + 24))
       .stop();
 
     for (let i = 0; i < 220; i++) sim.tick();
 
     setNodes([...simNodes]);
-    setLinks(simLinks as any);
+    setLinks(simLinks);
   }, [graph]);
 
   useEffect(() => {
@@ -78,8 +83,8 @@ export function KnowledgeGraphScreen() {
       .on('zoom', (event) => {
         gSel.attr('transform', event.transform.toString());
       });
-    svgSel.call(behavior as any);
-    svgSel.call(behavior.transform as any, zoomIdentity);
+    svgSel.call(behavior);
+    svgSel.call(behavior.transform, zoomIdentity);
     return () => {
       svgSel.on('.zoom', null);
     };

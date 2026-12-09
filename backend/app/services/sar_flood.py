@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from base64 import b64encode
+from functools import lru_cache
 from io import BytesIO
 import json
 from pathlib import Path
@@ -215,19 +216,27 @@ def train(root: Path, output: Path, epochs: int, modality: str = "sar") -> dict:
     return metrics
 
 
-def predict(path: Path, checkpoint: Path, modality: str = "sar", question: str | None = None) -> dict:
-    if question is not None:
-        flood_question_intent(question)
+@lru_cache(maxsize=4)
+def _load_flood_model(checkpoint: Path, modality: str):
     import torch
-    values, valid, _ = read_sturm_tile(path, modality)
+
     saved = torch.load(checkpoint, weights_only=True, map_location="cpu")
     if saved.get("modality", "sar") != modality or saved["version"] != MODEL_VERSION or not 0 < saved["threshold"] < 1:
         raise ValueError("The flood checkpoint is incompatible with the requested modality or version.")
     model = _model(PRODUCTS[modality][0]).eval()
     model.load_state_dict(saved["state_dict"], strict=True)
+    return model, saved["threshold"], saved["manifest_sha256"]
+
+
+def predict(path: Path, checkpoint: Path, modality: str = "sar", question: str | None = None) -> dict:
+    if question is not None:
+        flood_question_intent(question)
+    import torch
+    values, valid, _ = read_sturm_tile(path, modality)
+    model, threshold, manifest_sha256 = _load_flood_model(checkpoint.resolve(), modality)
     with torch.inference_mode():
         probabilities = model(torch.from_numpy(values)[None])[0, 0].sigmoid().numpy()
-    prediction = (probabilities >= saved["threshold"]) & valid
+    prediction = (probabilities >= threshold) & valid
     fraction = float(prediction.sum() / valid.sum())
     rgba = np.zeros((128, 128, 4), dtype=np.uint8)
     rgba[prediction] = [0, 200, 255, 150]
@@ -237,7 +246,7 @@ def predict(path: Path, checkpoint: Path, modality: str = "sar", question: str |
         "model": MODEL_NAMES[modality], "checkpoint_revision": MODEL_VERSION, "checkpoint_sha256": checksum(checkpoint),
         "answer": f"The model labeled {fraction:.1%} of valid pixels as possible flooding.",
         "parameters": {"device": "cpu", "modality": modality, "input_bands": values.shape[0],
-                       "threshold": saved["threshold"], "manifest_sha256": saved["manifest_sha256"]},
+                       "threshold": threshold, "manifest_sha256": manifest_sha256},
         "flood_fraction": fraction, "mask_png_base64": b64encode(output.getvalue()).decode("ascii"),
         "confidence": None,
     }

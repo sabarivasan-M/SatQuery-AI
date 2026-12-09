@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { api, assetUrl } from '../../api/client';
+import { api, artifactUrl, assetUrl, rasterAssetPreviewUrl } from '../../api/client';
 import { useAsync } from '../../hooks/useAsync';
 import { LoadingState, ErrorState } from '../../components/States';
 import { Panel, SectionLabel } from '../../components/Panel';
@@ -10,7 +10,7 @@ import { PIPELINE_STAGES, StageList, type StageStatus } from '../../components/S
 import { ConfidenceMeter } from '../../components/ConfidenceMeter';
 import { BlinkCompare, RasterFrame, SwipeCompare, type Overlay } from './RasterViews';
 import { SpatialMap, type MapFeature } from './SpatialMap';
-import type { EvidenceItem, ExecutionStep, Observation } from '../../api/types';
+import type { EvidenceItem, ExecutionStep } from '../../api/types';
 
 const STAGE_REVEAL_MS = 420;
 
@@ -69,8 +69,18 @@ export function Workspace() {
   const missionOutcome = mission?.status ?? 'pending';
 
   const obsByRole = useMemo(() => {
-    const map: Record<string, Observation> = {};
-    mission?.observations.forEach((o) => (map[o.role] = o));
+    const map: Record<string, { name: string; imageUrl: string }> = {};
+    mission?.observations.forEach((o) => {
+      map[o.role] = { name: o.name, imageUrl: assetUrl(o.image_path) };
+    });
+    if (mission && mission.observations.length === 0 && mission.raster_assets?.length) {
+      mission.raster_assets.forEach((asset) => {
+        map[asset.role] = {
+          name: `${asset.original_name} (${asset.raster_metadata.crs ?? 'native'})`,
+          imageUrl: rasterAssetPreviewUrl(asset.id),
+        };
+      });
+    }
     return map;
   }, [mission]);
 
@@ -138,33 +148,33 @@ export function Workspace() {
           <div className="flex-1">
             {mission.mode === 'bi_temporal' && obsByRole.before && obsByRole.after && (
               <>
-                {tab === 'before' && <RasterFrame imageUrl={assetUrl(obsByRole.before.image_path)} regionBbox={mission.region.bbox} label={obsByRole.before.name} />}
+                {tab === 'before' && <RasterFrame imageUrl={obsByRole.before.imageUrl} regionBbox={mission.region.bbox} label={obsByRole.before.name} />}
                 {tab === 'after' && (
                   <RasterFrame
-                    imageUrl={assetUrl(obsByRole.after.image_path)}
+                    imageUrl={obsByRole.after.imageUrl}
                     regionBbox={mission.region.bbox}
                     label={obsByRole.after.name}
                     overlays={overlaysFor('warn')}
                   />
                 )}
-                {tab === 'swipe' && <SwipeCompare beforeUrl={assetUrl(obsByRole.before.image_path)} afterUrl={assetUrl(obsByRole.after.image_path)} />}
-                {tab === 'blink' && <BlinkCompare beforeUrl={assetUrl(obsByRole.before.image_path)} afterUrl={assetUrl(obsByRole.after.image_path)} />}
+                {tab === 'swipe' && <SwipeCompare beforeUrl={obsByRole.before.imageUrl} afterUrl={obsByRole.after.imageUrl} />}
+                {tab === 'blink' && <BlinkCompare beforeUrl={obsByRole.before.imageUrl} afterUrl={obsByRole.after.imageUrl} />}
                 {tab === 'map' && <div className="aspect-square w-full"><SpatialMap regionBbox={mission.region.bbox} features={mapFeatures} onFeatureClick={(id) => setExplain(evidenceGeoms.find((e) => e.id === id) ?? null)} /></div>}
               </>
             )}
 
             {(mission.mode === 'optical_sar' || mission.mode === 'region_centric') && obsByRole.optical && obsByRole.sar && (
               <>
-                {tab === 'optical' && <RasterFrame imageUrl={assetUrl(obsByRole.optical.image_path)} regionBbox={mission.region.bbox} label={obsByRole.optical.name} overlays={overlaysFor('bad')} />}
-                {tab === 'sar' && <RasterFrame imageUrl={assetUrl(obsByRole.sar.image_path)} regionBbox={mission.region.bbox} label={obsByRole.sar.name} />}
+                {tab === 'optical' && <RasterFrame imageUrl={obsByRole.optical.imageUrl} regionBbox={mission.region.bbox} label={obsByRole.optical.name} overlays={overlaysFor('bad')} />}
+                {tab === 'sar' && <RasterFrame imageUrl={obsByRole.sar.imageUrl} regionBbox={mission.region.bbox} label={obsByRole.sar.name} />}
                 {tab === 'map' && <div className="aspect-square w-full"><SpatialMap regionBbox={mission.region.bbox} features={mapFeatures} onFeatureClick={(id) => setExplain(evidenceGeoms.find((e) => e.id === id) ?? null)} /></div>}
               </>
             )}
 
             {mission.mode === 'single_image' && obsByRole.single && (
               <>
-                {tab === 'scene' && <RasterFrame imageUrl={assetUrl(obsByRole.single.image_path)} regionBbox={mission.region.bbox} label={obsByRole.single.name} />}
-                {tab === 'grounding' && <RasterFrame imageUrl={assetUrl(obsByRole.single.image_path)} regionBbox={mission.region.bbox} label={obsByRole.single.name} overlays={overlaysFor('accent')} />}
+                {tab === 'scene' && <RasterFrame imageUrl={obsByRole.single.imageUrl} regionBbox={mission.region.bbox} label={obsByRole.single.name} />}
+                {tab === 'grounding' && <RasterFrame imageUrl={obsByRole.single.imageUrl} regionBbox={mission.region.bbox} label={obsByRole.single.name} overlays={overlaysFor('accent')} />}
                 {tab === 'map' && <div className="aspect-square w-full"><SpatialMap regionBbox={mission.region.bbox} features={mapFeatures} onFeatureClick={(id) => setExplain(evidenceGeoms.find((e) => e.id === id) ?? null)} /></div>}
               </>
             )}
@@ -265,11 +275,47 @@ export function Workspace() {
             </Panel>
           )}
 
-          {mission.validation && (
+          {mission.validation && (mission.validation.input_checks || mission.validation.geo_checks) && (
             <Panel title="Input & Geospatial Validation">
               <div className="divide-y divide-border-subtle">
-                {[...mission.validation.input_checks, ...mission.validation.geo_checks].map((c) => (
+                {[...(mission.validation.input_checks ?? []), ...(mission.validation.geo_checks ?? [])].map((c) => (
                   <CheckRow key={c.key} label={c.label} status={c.status} detail={c.detail} />
+                ))}
+              </div>
+            </Panel>
+          )}
+
+          {mission.model_executions && mission.model_executions.length > 0 && (
+            <Panel title="Model Executions">
+              <div className="space-y-1.5 text-xs">
+                {mission.model_executions.map((ex) => (
+                  <div key={ex.step_id} className="rounded border border-border-subtle p-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-ink-primary">{ex.implementation}</span>
+                      <StatusBadge status={ex.inference_kind} />
+                    </div>
+                    <div className="mt-0.5 font-mono text-[10px] text-ink-muted">
+                      v{ex.version ?? 'n/a'}{ex.checkpoint ? ` · ${ex.checkpoint.slice(0, 12)}…` : ''}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Panel>
+          )}
+
+          {mission.output_artifacts && mission.output_artifacts.length > 0 && (
+            <Panel title="Output Artifacts">
+              <div className="space-y-1.5 text-xs">
+                {mission.output_artifacts.map((art) => (
+                  <div key={art.id} className="flex items-center justify-between rounded border border-border-subtle p-2">
+                    <span className="font-mono text-ink-primary">{art.kind}</span>
+                    <a
+                      href={artifactUrl(art.id, true)}
+                      className="text-accent hover:underline"
+                    >
+                      Download
+                    </a>
+                  </div>
                 ))}
               </div>
             </Panel>

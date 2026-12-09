@@ -6,11 +6,12 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from PIL import Image
 from sqlalchemy.orm import Session
 
 from app.db.models import (
-    Evidence, ExecutionStep, Mission, ModelExecution, Observation, OutputArtifact, RasterAsset, UploadedRegion,
+    AuditLogEntry, Evidence, ExecutionStep, Mission, ModelExecution, Observation, OutputArtifact, RasterAsset, UploadedRegion,
 )
 from app.db.session import get_db
 from app.demo_data.generate_imagery import IMG_SIZE, STATIC_DIR
@@ -18,6 +19,7 @@ from app.demo_data.scenarios import REGIONS
 from app.orchestration.orchestrator import PipelineError, run_mission_pipeline
 from app.schemas.schemas import (
     AnalyzeRequest,
+    AuditLogOut,
     EvidenceOut,
     ExecutionStepOut,
     FeedbackRequest,
@@ -27,11 +29,14 @@ from app.schemas.schemas import (
     UnderstandQueryRequest,
     ValidateInputsRequest,
 )
+from app.services.audit import record_audit
 from app.services.geo_utils import bbox_polygon
+from app.services.inference_runtime import mission_inference_slot
 from app.services.input_validation import validate_geospatial, validate_inputs
 from app.services.knowledge_graph import build_knowledge_graph
+from app.services.native_uploads import UPLOAD_DIRECTORY, wgs84_bbox
 from app.services.query_understanding import understand_query
-from app.services.raster_ingestion import inspect_geotiff
+from app.services.raster_ingestion import inspect_geotiff, write_preview
 from app.services.region_catalog import get_region
 
 router = APIRouter(prefix="/api", tags=["missions"])
@@ -187,14 +192,15 @@ async def api_upload_and_analyze(
             raise HTTPException(400, "Invalid or unsupported prototype image.") from exc
         decoded.append((upload.filename or "Uploaded Observation", role, content, original_metadata, preview))
 
-    db.add(UploadedRegion(
+    uploaded_region = UploadedRegion(
         key=region_key,
         label=upload_title,
         description="User-uploaded observation processed by the prototype pipeline.",
         bbox=PROTOTYPE_BBOX,
         modes=[actual_mode],
         metadata_source="legacy_prototype",
-    ))
+    )
+    db.add(uploaded_region)
     mission = Mission(
         title=upload_title,
         query_text=query_text.strip() or "Describe this scene and analyze land-cover composition.",
@@ -220,6 +226,9 @@ async def api_upload_and_analyze(
             if is_tiff:
                 try:
                     original_metadata = {**inspect_geotiff(original_path), "source": "native_geotiff"}
+                    if role in ("single", "before"):
+                        real_bbox, _ = wgs84_bbox(original_metadata["wgs84_corners"])
+                        uploaded_region.bbox = real_bbox
                 except (OSError, ValueError):
                     raise HTTPException(400, "TIFF requires a valid native CRS and affine transform.") from None
             with preview_path.open("xb") as display:
@@ -230,7 +239,7 @@ async def api_upload_and_analyze(
                 mission_id=mission.id, region_key=region_key, role=role,
                 original_name=name, storage_key=storage_key, preview_path=filename,
                 sha256=hashlib.sha256(content).hexdigest(), raster_metadata=original_metadata,
-                sensor_metadata={"provenance": "unverified"},
+                sensor_metadata={"provenance": "unverified", **(original_metadata.get("provenance") or {})},
             ))
             db.add(Observation(
                 mission_id=mission.id, region_key=region_key, name=name, role=role,
@@ -269,6 +278,29 @@ def api_get_mission(mission_id: str, db: Session = Depends(get_db)):
     return _mission_detail(db, mission)
 
 
+@router.post("/missions/{mission_id}/run-orchestrator", response_model=MissionDetailOut)
+def api_run_orchestrator(mission_id: str, db: Session = Depends(get_db)):
+    mission = db.get(Mission, mission_id)
+    if not mission:
+        raise HTTPException(404, "Mission not found")
+    try:
+        slot = mission_inference_slot(mission_id)
+        slot.__enter__()
+    except BlockingIOError:
+        raise HTTPException(409, "Workflow is already running for this mission.")
+    try:
+        mission.status = "running"
+        db.commit()
+        run_mission_pipeline(db, mission)
+        return _mission_detail(db, mission)
+    except PipelineError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (OSError, ValueError, RuntimeError, ImportError) as exc:
+        raise HTTPException(422, f"Orchestrated workflow failed: {exc}") from exc
+    finally:
+        slot.__exit__(None, None, None)
+
+
 @router.patch("/missions/{mission_id}/feedback", response_model=MissionSummaryOut)
 def api_update_feedback(mission_id: str, req: FeedbackRequest, db: Session = Depends(get_db)):
     mission = db.get(Mission, mission_id)
@@ -278,6 +310,7 @@ def api_update_feedback(mission_id: str, req: FeedbackRequest, db: Session = Dep
         mission.saved = req.saved
     if req.user_feedback is not None:
         mission.user_feedback = req.user_feedback
+    record_audit(db, "mission_feedback_updated", mission_id=mission_id, details=f"saved={mission.saved}")
     db.commit()
     db.refresh(mission)
     return mission
@@ -295,7 +328,20 @@ def api_knowledge_graph(mission_id: str, db: Session = Depends(get_db)):
         raise HTTPException(404, "Mission not found")
     observations = db.query(Observation).filter(Observation.region_key == mission.region_key).all()
     evidence_items = db.query(Evidence).filter(Evidence.mission_id == mission_id).all()
-    return build_knowledge_graph(mission, observations, evidence_items, get_region(db, mission.region_key))
+    raster_assets = db.query(RasterAsset).filter(RasterAsset.mission_id == mission_id).all()
+    model_executions = (
+        db.query(ModelExecution).join(ExecutionStep)
+        .filter(ExecutionStep.mission_id == mission_id)
+        .order_by(ExecutionStep.step_index).all()
+    )
+    output_artifacts = (
+        db.query(OutputArtifact).join(ModelExecution).join(ExecutionStep)
+        .filter(ExecutionStep.mission_id == mission_id).order_by(ExecutionStep.step_index, OutputArtifact.id).all()
+    )
+    return build_knowledge_graph(
+        mission, observations, evidence_items, get_region(db, mission.region_key),
+        raster_assets=raster_assets, model_executions=model_executions, output_artifacts=output_artifacts,
+    )
 
 
 @router.post("/report/{mission_id}")
@@ -338,4 +384,49 @@ def api_generate_report(mission_id: str, db: Session = Depends(get_db)):
         for execution in detail.model_executions:
             lines.append(f"- {execution.implementation} · {execution.inference_kind} · {execution.version or 'unversioned'}")
     report_text = "\n".join(lines)
+    record_audit(db, "mission_report_generated", mission_id=mission_id, details="Exported markdown report.")
+    db.commit()
     return {"mission_id": mission_id, "format": "markdown", "content": report_text}
+
+
+@router.get("/artifacts/{artifact_id}")
+def api_get_artifact(artifact_id: str, download: bool = False, db: Session = Depends(get_db)):
+    artifact = db.get(OutputArtifact, artifact_id)
+    if artifact is None:
+        raise HTTPException(404, "Artifact not found.")
+    root = UPLOAD_DIRECTORY.resolve()
+    target = (root / artifact.storage_key).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        raise HTTPException(404, "Artifact file is missing.")
+    media_type = "application/json" if target.suffix.lower() == ".json" else "application/octet-stream"
+    headers = {"Content-Disposition": f'attachment; filename="{artifact.kind}-{artifact.id}{target.suffix}"'} if download else {}
+    return FileResponse(target, media_type=media_type, headers=headers)
+
+
+@router.get("/rasters/assets/{asset_id}/preview")
+def api_get_raster_asset_preview(asset_id: str, db: Session = Depends(get_db)):
+    asset = db.get(RasterAsset, asset_id)
+    if asset is None:
+        raise HTTPException(404, "Raster asset not found.")
+    if asset.preview_path:
+        static_preview = (STATIC_DIR / asset.preview_path).resolve()
+        if static_preview.is_relative_to(STATIC_DIR.resolve()) and static_preview.is_file():
+            return FileResponse(static_preview, media_type="image/png")
+    if not asset.storage_key:
+        raise HTTPException(404, "Raster asset has no stored file.")
+    root = UPLOAD_DIRECTORY.resolve()
+    raw = (root / asset.storage_key).resolve()
+    if not raw.is_relative_to(root) or not raw.is_file():
+        raise HTTPException(404, "Stored raster file is missing.")
+    cached_preview = (root / f"{asset.id}.preview.png").resolve()
+    if not cached_preview.is_file():
+        write_preview(raw, cached_preview)
+    return FileResponse(cached_preview, media_type="image/png")
+
+
+@router.get("/audit-log", response_model=list[AuditLogOut])
+def api_list_audit_log(mission_id: str | None = None, db: Session = Depends(get_db)):
+    query = db.query(AuditLogEntry)
+    if mission_id is not None:
+        query = query.filter(AuditLogEntry.mission_id == mission_id)
+    return query.order_by(AuditLogEntry.timestamp.desc()).limit(200).all()

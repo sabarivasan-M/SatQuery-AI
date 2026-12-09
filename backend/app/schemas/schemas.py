@@ -88,6 +88,63 @@ class OutputArtifactOut(BaseModel):
     kind: str
 
 
+class AuditLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    mission_id: str | None
+    action: str
+    actor: str
+    details: str
+    timestamp: datetime
+
+
+class BenchmarkRunOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True, protected_namespaces=("model_validate", "model_dump"))
+
+    id: str
+    benchmark: str
+    split: str
+    model_name: str
+    checkpoint_sha256: str | None
+    sample_count: int
+    status: str
+    metrics: dict
+    provenance: dict
+    created_at: datetime
+
+
+class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    username: str
+    role: str
+    is_active: bool
+    created_at: datetime
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
+
+
+class InferenceJobOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    mission_id: str
+    job_type: str
+    status: str
+    payload: dict
+    result: dict | None
+    error: str | None
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+
+
 class ModelRegistryOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

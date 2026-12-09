@@ -5,7 +5,7 @@ Nothing here is a decorative static diagram.
 
 from __future__ import annotations
 
-from app.db.models import Evidence, Mission, Observation
+from app.db.models import Evidence, Mission, ModelExecution, Observation, OutputArtifact, RasterAsset
 from app.db.session import SessionLocal
 from app.demo_data.scenarios import EXTERNAL_SIGNAL, OPTICAL_SAR
 from app.services.correlation import correlate_external_signal
@@ -13,6 +13,8 @@ from app.services.correlation import correlate_external_signal
 
 def build_knowledge_graph(
     mission: Mission, observations: list[Observation], evidence_items: list[Evidence], region: dict | None,
+    raster_assets: list[RasterAsset] | None = None, model_executions: list[ModelExecution] | None = None,
+    output_artifacts: list[OutputArtifact] | None = None,
 ) -> dict:
     region = region or {
         "label": mission.title,
@@ -28,8 +30,10 @@ def build_knowledge_graph(
         "detail": {"description": region["description"], "bbox": region["bbox"]},
     })
 
+    source_node_ids: list[str] = []
     for obs in observations:
         node_id = f"observation:{obs.id}"
+        source_node_ids.append(node_id)
         nodes.append({
             "id": node_id, "type": "observation",
             "label": f"{obs.sensor_type.upper()} · {obs.acquisition_time.date()}",
@@ -44,27 +48,58 @@ def build_knowledge_graph(
             "detail": {"spatial_relationship": "within region footprint"},
         })
 
+    if not observations and raster_assets:
+        for asset in raster_assets:
+            node_id = f"raster:{asset.id}"
+            source_node_ids.append(node_id)
+            modality = (asset.sensor_metadata or {}).get("modality", "raster")
+            acq = asset.acquisition_time.date().isoformat() if asset.acquisition_time else "undated"
+            nodes.append({
+                "id": node_id, "type": "observation",
+                "label": f"{str(modality).upper()} · {acq}",
+                "detail": {
+                    "name": asset.original_name,
+                    "role": asset.role,
+                    "modality": modality,
+                    "crs": (asset.raster_metadata or {}).get("crs"),
+                    "dimensions": f"{(asset.raster_metadata or {}).get('width')}×{(asset.raster_metadata or {}).get('height')}",
+                    "sha256": asset.sha256,
+                    "acquisition_time": asset.acquisition_time.isoformat() if asset.acquisition_time else None,
+                    "model_or_tool": "Native GeoTIFF Store",
+                },
+            })
+            edges.append({
+                "source": region_node_id, "target": node_id, "relationship": "has_observation",
+                "detail": {"spatial_relationship": "native GeoTIFF footprint"},
+            })
+
     result_node_id = f"result:{mission.id}"
     result = mission.result or {}
     workflow = mission.workflow or {}
     result_label = {
         "change_detection": "Detected Change", "cross_modal": "Cross-Modal Result",
         "vqa": "Scene Analysis", "captioning": "Scene Analysis", "grounding": "Grounded Region",
-    }.get(workflow.get("primary_task"), "Analysis Result")
+    }.get(workflow.get("primary_task"), result.get("task", "Analysis Result").replace("_", " ").title())
 
+    trained_models = [e.implementation for e in (model_executions or []) if e.inference_kind == "trained"]
+    produced_by = (
+        ", ".join(trained_models)
+        or ", ".join(m["name"] for m in workflow.get("selected_models", []))
+        or "n/a"
+    )
     nodes.append({
         "id": result_node_id, "type": "result", "label": result_label,
         "detail": {
-            "produced_by": ", ".join(m["name"] for m in workflow.get("selected_models", [])) or "n/a",
-            "primary_task": workflow.get("primary_task"),
+            "produced_by": produced_by,
+            "primary_task": workflow.get("primary_task") or result.get("task"),
             "confidence": (mission.confidence or {}).get("overall_percent"),
             "answer": result.get("answer"),
         },
     })
-    for obs in observations:
+    for source_id in source_node_ids:
         edges.append({
-            "source": f"observation:{obs.id}", "target": result_node_id, "relationship": "produced_result",
-            "detail": {"model_or_tool": ", ".join(m["name"] for m in workflow.get("selected_models", []))},
+            "source": source_id, "target": result_node_id, "relationship": "produced_result",
+            "detail": {"model_or_tool": produced_by},
         })
 
     feature_keys = {"vegetation": "Vegetation", "water": "Water", "builtup": "Built-Up", "fallow_or_bare": "Fallow / Bare Soil"}
@@ -99,6 +134,35 @@ def build_knowledge_graph(
                     "detail": {"value": metrics.get(key, flat_values.get(key))},
                 })
 
+    for idx, ex in enumerate(model_executions or []):
+        ex_id = f"execution:{ex.step_id}"
+        nodes.append({
+            "id": ex_id, "type": "model_execution",
+            "label": ex.implementation,
+            "detail": {
+                "inference_kind": ex.inference_kind,
+                "version": ex.version,
+                "checkpoint": ex.checkpoint,
+                "parameters": ex.parameters,
+            },
+        })
+        edges.append({
+            "source": ex_id, "target": result_node_id, "relationship": "executed_for",
+            "detail": {"step_index": idx + 1, "inference_kind": ex.inference_kind},
+        })
+
+    for art in (output_artifacts or []):
+        art_id = f"artifact:{art.id}"
+        nodes.append({
+            "id": art_id, "type": "output_artifact",
+            "label": art.kind.replace("_", " ").title(),
+            "detail": {"artifact_id": art.id, "kind": art.kind, "execution_step_id": art.execution_step_id},
+        })
+        edges.append({
+            "source": f"execution:{art.execution_step_id}", "target": art_id, "relationship": "persisted_artifact",
+            "detail": {"kind": art.kind},
+        })
+
     # Innovation 2 tie-in: for the coastal wetland region, surface the external
     # observation + possible-association nodes automatically.
     if mission.region_key == OPTICAL_SAR["region_key"]:
@@ -107,7 +171,7 @@ def build_knowledge_graph(
             from app.db.models import ExternalObservation
             ext_points = db.query(ExternalObservation).filter_by(region_key=mission.region_key).all()
             ambiguous = OPTICAL_SAR["layout"]["ambiguous_patch"]
-            corr = correlate_external_signal(ext_points, (ambiguous["cx"], ambiguous["cy"]))
+            corr = correlate_external_signal(ext_points, (ambiguous["cx"], ambiguous["cy"]), region_bbox=region.get("bbox"))
         finally:
             db.close()
 

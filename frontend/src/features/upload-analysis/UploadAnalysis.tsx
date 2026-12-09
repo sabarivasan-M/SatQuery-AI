@@ -37,6 +37,7 @@ export function UploadAnalysis() {
   const [uploadStage, setUploadStage] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [showLegacyUpload, setShowLegacyUpload] = useState(false);
 
   // Clean up object URLs on unmount
   useEffect(() => {
@@ -139,6 +140,19 @@ export function UploadAnalysis() {
       <div className="flex-1 overflow-y-auto p-8">
         <div className="mx-auto max-w-5xl space-y-6">
           <RasterPreflight />
+
+          <div className="border-t border-border-subtle pt-4">
+            <button
+              type="button"
+              onClick={() => setShowLegacyUpload((prev) => !prev)}
+              className="text-xs font-semibold text-ink-muted hover:text-ink-primary"
+            >
+              {showLegacyUpload ? '▾ Hide legacy PNG/JPG prototype upload' : '▸ Show legacy PNG/JPG prototype upload (512×512 synthetic grid)'}
+            </button>
+          </div>
+
+          {showLegacyUpload && (
+          <>
           {/* Analysis Type */}
           <div>
             <SectionLabel className="mb-3">Prototype analysis mode</SectionLabel>
@@ -450,6 +464,8 @@ export function UploadAnalysis() {
 
             {error && <span className="text-xs text-bad">{error}</span>}
           </div>
+          </>
+          )}
         </div>
       </div>
     </div>
